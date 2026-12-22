@@ -32,27 +32,41 @@ class NotificationCoordinator {
       await storage.saveString('LastKnownTopMailId', allIds.first);
     }
 
+    // Cancel stale notifications for messages that are now read on the server
+    for (final m in mails) {
+      if (m.isRead && m.ID.trim().isNotEmpty) {
+        await AppNotifications.cancelMailNotification(m.ID);
+      }
+    }
+
     if (!needMsgNotif || newlyClaimedIds.isEmpty) return;
 
+    final mutedIds = await storage.DataCache.getMutedMailConversationIds();
     final claimedSet = newlyClaimedIds.toSet();
-    final newMails = mails.where((m) => claimedSet.contains(m.ID.trim())).toList();
+    final newMails = mails
+        .where((m) => claimedSet.contains(m.ID.trim()) && !mutedIds.contains(m.ID.trim()))
+        .toList();
     if (newMails.isEmpty) return;
 
     if (initializeNotifications) {
-      await AppNotifications.initialize();
+      await AppNotifications.initialize(requestPermissions: false);
     }
 
     if (newMails.length == 1) {
       final m = newMails.first;
-      await AppNotifications.showNotification(
-        'Új Neptun üzenet',
-        '${m.senderName}: ${m.subject}',
+      await AppNotifications.showMailNotification(
+        title: 'Új Neptun üzenet',
+        desc: '${m.senderName}: ${m.subject}',
+        messageIds: [m.ID.trim()],
+        isSingleConversation: true,
       );
     } else {
       final m = newMails.first;
-      await AppNotifications.showNotification(
-        'Új Neptun üzenetek (${newMails.length})',
-        '${m.senderName}: ${m.subject} és még ${newMails.length - 1} új üzenet',
+      await AppNotifications.showMailNotification(
+        title: 'Új Neptun üzenetek (${newMails.length})',
+        desc: '${m.senderName}: ${m.subject} és még ${newMails.length - 1} új üzenet',
+        messageIds: newMails.map((e) => e.ID.trim()).toList(),
+        isSingleConversation: false,
       );
     }
   }
@@ -95,21 +109,26 @@ class NotificationCoordinator {
     if (newPending.isEmpty) return;
 
     if (initializeNotifications) {
-      await AppNotifications.initialize();
+      await AppNotifications.initialize(requestPermissions: false);
     }
 
     if (newPending.length == 1) {
       final g = newPending.first;
       final markText = g.result.isNotEmpty ? ' (${g.result})' : '';
+      final actionHint = api.OfferedGradesRequest.isRejectionContractVerified
+          ? 'elfogadható vagy elutasítható.'
+          : 'megtekinthető és elfogadható.';
       await AppNotifications.showNotification(
         'Új megajánlott jegy',
-        '${g.subjectName}$markText – elfogadható vagy elutasítható.',
+        '${g.subjectName}$markText – $actionHint',
+        id: AppNotifications.notificationIdForOfferedGrade(g.id),
       );
     } else {
       final g = newPending.first;
       await AppNotifications.showNotification(
         'Új megajánlott jegyek (${newPending.length})',
         '${g.subjectName} (${g.result}) és még ${newPending.length - 1} megajánlott jegy.',
+        id: AppNotifications.notificationIdForOfferedGradeBatch(),
       );
     }
   }

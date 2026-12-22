@@ -15,6 +15,8 @@ class MarkbookElementWidget extends StatelessWidget {
   final Callback onPopupResult;
   final int listIndex;
   final int ghostGrade;
+  final String? resultName;
+  final String? statusText;
 
   const MarkbookElementWidget({
     super.key,
@@ -26,6 +28,8 @@ class MarkbookElementWidget extends StatelessWidget {
     required this.onPopupResult,
     required this.listIndex,
     required this.ghostGrade,
+    this.resultName,
+    this.statusText,
   });
 
   Color getGradeColor() {
@@ -302,12 +306,18 @@ class MarkbookElementWidget extends StatelessWidget {
                       const SizedBox(width: 4),
                       Text(
                         completed
-                            ? "Teljesített tantárgy"
+                            ? ((resultName != null && resultName!.trim().isNotEmpty)
+                                ? resultName!.trim()
+                                : "Teljesített tantárgy")
                             : (isFailure
-                                ? "Nem teljesített"
+                                ? ((resultName != null && resultName!.trim().isNotEmpty)
+                                    ? resultName!.trim()
+                                    : "Nem teljesített")
                                 : (ghostGrade != -1
                                     ? "Szimulált szellemjegy"
-                                    : "Értékelésre vár")),
+                                    : ((statusText != null && statusText!.trim().isNotEmpty)
+                                        ? statusText!.trim()
+                                        : "Értékelésre vár"))),
                         style: TextStyle(
                           color: completed
                               ? gradeColor.withValues(alpha: 0.85)

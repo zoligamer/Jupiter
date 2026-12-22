@@ -87,6 +87,40 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
     _instance?.switchView(to);
   }
 
+  static Future<void> refreshMarkbookFromExternal() async {
+    final inst = _instance;
+    if (inst == null || !inst.mounted) return;
+    await inst.onMarkbookRefresh();
+  }
+
+  static void applyExternalMailRead(String mailId) {
+    final inst = _instance;
+    if (inst == null || !inst.mounted) return;
+    final trimmed = mailId.trim();
+    if (trimmed.isEmpty) return;
+    bool changed = false;
+    for (final m in inst.mailEntries) {
+      if (m.ID.trim() == trimmed && !m.isRead) {
+        m.isRead = true;
+        changed = true;
+      }
+    }
+    if (changed) {
+      inst.unreadMailCount = inst.mailEntries.where((m) => !m.isRead).length;
+      inst.setupMails();
+    }
+  }
+
+  static void refreshMailsUI() {
+    final inst = _instance;
+    if (inst == null || !inst.mounted) return;
+    storage.DataCache.getMutedMailConversationIds().then((muted) {
+      if (!inst.mounted) return;
+      inst._mutedMailIds = muted;
+      inst.setupMails();
+    });
+  }
+
   bool _showBlur = false;
   void setBlur(bool state){
     if (!mounted) return;
@@ -179,6 +213,9 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
   int totalMailCount = 0;
   int allLoadedMailCount = 0;
   bool hasMoreMails = true;
+  bool isLoadingMarkbook = true;
+  Set<String> _mutedMailIds = <String>{};
+  Future<void>? _fetchMailsInFlight;
   api.CreditProgressModel? creditProgress;
   final List<ScrollController> _dayScrollControllers = List.generate(7, (_) => ScrollController());
 
@@ -1369,27 +1406,6 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
   }
 
   void _mbookPopupResult(int result, int idx){
-    if(result == -1){
-      setState(() {
-        final e = markbookList[idx] as mbook.MarkbookElementWidget;
-        setState(() {
-          markbookList[idx] = mbook.MarkbookElementWidget(
-            name: e.name,
-            credit: e.credit,
-            completed: e.completed,
-            grade: e.grade,
-            isFailed: e.isFailed,
-            onPopupResult: e.onPopupResult,
-            listIndex: e.listIndex,
-            ghostGrade: -1,
-          );
-          _markbookCalcGhostAvg();
-        });
-      });
-      return;
-    }
-
-    final grade = result + 1;
     final e = markbookList[idx] as mbook.MarkbookElementWidget;
     setState(() {
       markbookList[idx] = mbook.MarkbookElementWidget(
@@ -1400,7 +1416,9 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
         isFailed: e.isFailed,
         onPopupResult: e.onPopupResult,
         listIndex: e.listIndex,
-        ghostGrade: grade,
+        ghostGrade: result == -1 ? -1 : result + 1,
+        resultName: e.resultName,
+        statusText: e.statusText,
       );
       _markbookCalcGhostAvg();
     });
@@ -1467,6 +1485,8 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
         onPopupResult: _mbookPopupResult,
         listIndex: idx,
         ghostGrade: -1,
+        resultName: item.resultName,
+        statusText: item.statusText,
       ));
       idx++;
     }
@@ -1491,6 +1511,8 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
           onPopupResult: _mbookPopupResult,
           listIndex: idx,
           ghostGrade: -1,
+          resultName: item.resultName,
+          statusText: item.statusText,
         ));
         idx++;
       }
@@ -1514,7 +1536,7 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
       }
     }
     totalAvg30 = totalAvg / 30;
-    totalAvg /= currCredits;
+    totalAvg = currCredits > 0 ? totalAvg / currCredits : 0;
   }
 
   void _markbookCalcGhostAvg(){
@@ -1542,7 +1564,7 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
       catch(_){}
     }
     totalAvg30 = totalAvg / 30;
-    totalAvg /= currCredits;
+    totalAvg = currCredits > 0 ? totalAvg / currCredits : 0;
   }
 
   void refreshPayments(){
@@ -1813,15 +1835,22 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
   Future<void> _loadMoreMails() async {
     if (currentMailLoadingDebounce || !hasMoreMails) return;
     currentMailLoadingDebounce = true;
-    setState(() {
-      _setupMails();
-    });
-    await fetchMails(force: true, isPaging: true);
     if (mounted) {
       setState(() {
-        currentMailLoadingDebounce = false;
         _setupMails();
       });
+    }
+    try {
+      await fetchMails(force: true, isPaging: true);
+    } catch (e) {
+      debugPrint("Hiba további üzenetek betöltésekor: $e");
+    } finally {
+      currentMailLoadingDebounce = false;
+      if (mounted) {
+        setState(() {
+          _setupMails();
+        });
+      }
     }
   }
 
@@ -1871,40 +1900,40 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
         sendTime: item.sendDateMs,
         isRead: item.isRead,
         mailID: item.ID,
+        isMuted: _mutedMailIds.contains(item.ID.trim()),
         callback: (element){
+          if (element.isRead) {
+            return;
+          }
           setState(() {
-            if(element.isRead){
-              return;
-            }
             item.isRead = true;
-            final indx = mailList.indexOf(element);
-            if (indx != -1) {
-              mailList.removeAt(indx);
-              mailList.insert(indx, MailElementWidget(
-                subject: element.subject,
-                details: element.details,
-                sender: element.sender,
-                sendTime: element.sendTime,
-                isRead: true,
-                mailID: element.mailID,
-                callback: (_){},
-              ));
-            }
+            _setupMails();
             final remainingUnread = mailEntries.where((m) => !m.isRead).length;
             unreadMailCount = remainingUnread;
-            storage.saveInt('CachedMailsUnread', unreadMailCount);
-            storage.DataCache.setUnreadMailCount(unreadMailCount);
-            Future.delayed(Duration.zero, ()async{
-              await api.MailRequest.setMailRead(element.mailID);
+          });
+          storage.saveInt('CachedMailsUnread', unreadMailCount);
+          storage.DataCache.setUnreadMailCount(unreadMailCount);
+          unawaited(AppNotifications.cancelMailNotification(element.mailID));
+          Future.delayed(Duration.zero, ()async{
+            final ok = await api.MailRequest.setMailRead(element.mailID);
+            if (!ok) {
+              // Revert local read state only if backend explicitly failed to acknowledge
               if (mounted) {
                 setState(() {
-                  final localUnread = mailEntries.where((m) => !m.isRead).length;
-                  unreadMailCount = localUnread;
-                  storage.saveInt('CachedMailsUnread', unreadMailCount);
-                  storage.DataCache.setUnreadMailCount(unreadMailCount);
+                  item.isRead = false;
+                  unreadMailCount = mailEntries.where((m) => !m.isRead).length;
+                  _setupMails();
                 });
+                await storage.DataCache.setUnreadMailCount(unreadMailCount);
               }
-            });
+              return;
+            }
+            if (mounted) {
+              setState(() {
+                unreadMailCount = mailEntries.where((m) => !m.isRead).length;
+              });
+              await storage.DataCache.setUnreadMailCount(unreadMailCount);
+            }
           });
         },
       ));
@@ -1934,40 +1963,35 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
 
   Future<void> markAllMailsAsRead() async {
     final unreadItems = mailEntries.where((m) => !m.isRead).toList();
-    for (var item in mailEntries) {
-      item.isRead = true;
+    if (unreadItems.isEmpty) return;
+
+    int failedCount = 0;
+    for (final item in unreadItems) {
+      final ok = await api.MailRequest.setMailRead(item.ID);
+      if (ok) {
+        item.isRead = true;
+        await AppNotifications.cancelMailNotification(item.ID);
+      } else {
+        failedCount++;
+      }
     }
-    unreadMailCount = 0;
-    await storage.saveInt('CachedMailsUnread', 0);
-    await storage.DataCache.setUnreadMailCount(0);
+
+    final remainingUnread = mailEntries.where((m) => !m.isRead).length;
+    unreadMailCount = remainingUnread;
+    await storage.saveInt('CachedMailsUnread', unreadMailCount);
+    await storage.DataCache.setUnreadMailCount(unreadMailCount);
     setupMails(clear: true);
 
     Fluttertoast.showToast(
-      msg: AppStrings.getLanguagePack().messagePage_AllMarkedAsReadToast,
+      msg: failedCount == 0
+          ? AppStrings.getLanguagePack().messagePage_AllMarkedAsReadToast
+          : 'Néhány üzenetet ($failedCount db) nem sikerült olvasottnak jelölni.',
       toastLength: Toast.LENGTH_SHORT,
       gravity: ToastGravity.SNACKBAR,
       backgroundColor: AppColors.getTheme().rootBackground,
       textColor: AppColors.getTheme().textColor,
     );
     if (mounted) setState(() {});
-
-    Future.delayed(Duration.zero, () async {
-      try {
-        for (var item in unreadItems) {
-          await api.MailRequest.setMailRead(item.ID);
-        }
-        await api.MailRequest.getUnreadMessageCount();
-        if (mounted) {
-          setState(() {
-            unreadMailCount = 0;
-            storage.saveInt('CachedMailsUnread', 0);
-            storage.DataCache.setUnreadMailCount(0);
-          });
-        }
-      } catch (e) {
-        debugPrint("Hiba az összes olvasottá tétele során: $e");
-      }
-    });
   }
 
   Future<void> stepCalendarBack() async{
@@ -2360,9 +2384,9 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
     final bool hasNetwork = storage.DataCache.getHasNetwork();
 
     if (!forceOnline) {
-      final raw = storage.DataCache.getCachedMarkbookRaw();
-      if (raw != null && raw.isNotEmpty) {
-        try {
+      try {
+        final raw = storage.DataCache.getCachedMarkbookRaw();
+        if (raw != null && raw.isNotEmpty) {
           final dec = conv.jsonDecode(raw);
           if (dec is Map) {
             final cachedTerm = dec['termId']?.toString() ?? '';
@@ -2379,33 +2403,42 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
               }
             }
           }
-        } catch (e) {
-          debugPrint("Markbook cache parse hiba: $e");
         }
+        creditProgress = await api.MarkbookRequest.getCreditProgress();
+      } catch (e) {
+        debugPrint("Markbook cache parse hiba: $e");
+      } finally {
+        isLoadingMarkbook = false;
       }
+      return;
+    }
+
+    if (!hasNetwork) {
+      isLoadingMarkbook = false;
+      return;
+    }
+
+    try {
+      final request = await api.MarkbookRequest.getMarkbookSubjects(termId: currentTerm.isNotEmpty ? currentTerm : null);
       creditProgress = await api.MarkbookRequest.getCreditProgress();
-      return;
-    }
 
-    if (!hasNetwork) return;
+      if (request == null) {
+        return;
+      }
+      if (request.isEmpty && markbookEntries.isNotEmpty) {
+        return;
+      }
 
-    final request = await api.MarkbookRequest.getMarkbookSubjects(termId: currentTerm.isNotEmpty ? currentTerm : null);
-    creditProgress = await api.MarkbookRequest.getCreditProgress();
-
-    if (request == null) {
-      return;
-    }
-    if (request.isEmpty && markbookEntries.isNotEmpty) {
-      return;
-    }
-
-    markbookEntries = request;
-    if (markbookEntries.isNotEmpty) {
-      await storage.DataCache.setCachedMarkbookRaw(conv.jsonEncode({
-        'termId': currentTerm,
-        'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
-        'entries': markbookEntries.map((e) => e.toString()).toList(),
-      }));
+      markbookEntries = request;
+      if (markbookEntries.isNotEmpty) {
+        await storage.DataCache.setCachedMarkbookRaw(conv.jsonEncode({
+          'termId': currentTerm,
+          'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
+          'entries': markbookEntries.map((e) => e.toString()).toList(),
+        }));
+      }
+    } finally {
+      isLoadingMarkbook = false;
     }
   }
 
@@ -2508,105 +2541,129 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
   bool currentMailLoadingDebounce = false;
   bool isLoadingMails = true;
   late ScrollController currentMailPageController;
-  Future<void> fetchMails({bool force = false, bool isPaging = false})async{
-    if (!force && !isPaging) {
-      final raw = storage.DataCache.getCachedMailsRaw();
-      if (raw != null && raw.isNotEmpty) {
-        try {
-          final dec = conv.jsonDecode(raw);
-          if (dec is Map && dec['entries'] is List) {
-            final loaded = <api.MailEntry>[];
-            for (final item in (dec['entries'] as List)) {
-              if (item != null) {
-                loaded.add(api.MailEntry("ERROR", "ERROR", "ERROR", 0, false, "").fillWithExisting(item.toString()));
-              }
-            }
-            if (loaded.isNotEmpty) {
-              mailEntries = loaded;
-            }
-            final cachedUnread = (dec['unread'] as num?)?.toInt() ?? 0;
-            final cachedTotal = (dec['total'] as num?)?.toInt() ?? mailEntries.length;
-            final localUnread = mailEntries.where((m) => !m.isRead).length;
-            unreadMailCount = localUnread > 0 ? localUnread : cachedUnread;
-            totalMailCount = cachedTotal;
-            storage.DataCache.setUnreadMailCount(unreadMailCount);
-          }
-        } catch (e) {
-          debugPrint("Mails cache parse hiba: $e");
-        }
-      }
-      isLoadingMails = false;
+  Future<void> fetchMails({bool force = false, bool isPaging = false}) async {
+    // Deduplicate concurrent non-paging fetches so startup/resume/timer/refresh don't race
+    if (!isPaging && _fetchMailsInFlight != null) {
+      await _fetchMailsInFlight;
       return;
     }
 
-    if (!storage.DataCache.getHasNetwork()) {
-      isLoadingMails = false;
-      return;
-    }
-
-    int targetPage = isPaging ? (currentMailPage + 1) : 1;
-    final request = await api.MailRequest.getMails(targetPage);
-    if (request == null) {
-      isLoadingMails = false;
-      return;
-    }
-    if (request.isEmpty) {
-      if (isPaging) {
-        hasMoreMails = false;
-      } else {
-        mailEntries.clear();
-        currentMailPage = 1;
-        hasMoreMails = false;
-        unreadMailCount = 0;
-        totalMailCount = 0;
-        storage.DataCache.setUnreadMailCount(0);
-        await storage.DataCache.setCachedMailsRaw(conv.jsonEncode({
-          'unread': 0,
-          'total': 0,
-          'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
-          'entries': const [],
-        }));
-      }
-      isLoadingMails = false;
-      return;
-    }
-
-    if (request.length < 20) {
-      hasMoreMails = false;
-    }
-
-    // Új olvasatlan üzenetek figyelése és egyszeri, izolátumok közötti szinkronizált értesítés küldése
+    final future = _fetchMailsInternal(force: force, isPaging: isPaging);
     if (!isPaging) {
-      await NotificationCoordinator.notifyIfNewMails(request);
+      _fetchMailsInFlight = future;
     }
-
-    if (isPaging) {
-      currentMailPage = targetPage;
-      final existingIds = mailEntries.map((m) => m.ID).toSet();
-      final newUnique = request.where((m) => !existingIds.contains(m.ID)).toList();
-      if (newUnique.isEmpty) {
-        hasMoreMails = false;
-      } else {
-        mailEntries.addAll(newUnique);
+    try {
+      await future;
+    } finally {
+      if (!isPaging && identical(_fetchMailsInFlight, future)) {
+        _fetchMailsInFlight = null;
       }
-    } else {
-      mailEntries = List<api.MailEntry>.from(request);
-      currentMailPage = 1;
-      hasMoreMails = request.length >= 20;
     }
+  }
 
-    final nums = await api.MailRequest.getUnreadMessagesAndAllMessages();
-    final localUnread = mailEntries.where((m) => !m.isRead).length;
-    unreadMailCount = (nums.isNotEmpty && nums[0] > 0) ? nums[0] : localUnread;
-    totalMailCount = (nums.length > 1 && nums[1] > 0) ? nums[1] : mailEntries.length;
+  Future<void> _fetchMailsInternal({bool force = false, bool isPaging = false}) async {
+    try {
+      _mutedMailIds = await storage.DataCache.getMutedMailConversationIds();
 
-    storage.DataCache.setUnreadMailCount(unreadMailCount);
-    await storage.DataCache.setCachedMailsRaw(conv.jsonEncode({
-      'unread': unreadMailCount,
-      'total': totalMailCount,
-      'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
-      'entries': mailEntries.map((e) => e.toString()).toList(),
-    }));
+      if (!force && !isPaging) {
+        final raw = storage.DataCache.getCachedMailsRaw();
+        if (raw != null && raw.isNotEmpty) {
+          try {
+            final dec = conv.jsonDecode(raw);
+            if (dec is Map && dec['entries'] is List) {
+              final loaded = <api.MailEntry>[];
+              for (final item in (dec['entries'] as List)) {
+                if (item != null) {
+                  loaded.add(api.MailEntry("ERROR", "ERROR", "ERROR", 0, false, "").fillWithExisting(item.toString()));
+                }
+              }
+              if (loaded.isNotEmpty) {
+                mailEntries = loaded;
+              }
+              final cachedUnread = (dec['unread'] as num?)?.toInt() ?? 0;
+              final cachedTotal = (dec['total'] as num?)?.toInt() ?? mailEntries.length;
+              final localUnread = mailEntries.where((m) => !m.isRead).length;
+              unreadMailCount = localUnread > 0 ? localUnread : cachedUnread;
+              totalMailCount = cachedTotal;
+              storage.DataCache.setUnreadMailCount(unreadMailCount);
+            }
+          } catch (e) {
+            debugPrint("Mails cache parse hiba: $e");
+          }
+        }
+        return;
+      }
+
+      if (!storage.DataCache.getHasNetwork()) {
+        return;
+      }
+
+      int targetPage = isPaging ? (currentMailPage + 1) : 1;
+      final request = await api.MailRequest.getMails(targetPage);
+      if (request == null) {
+        return;
+      }
+      if (request.isEmpty) {
+        if (isPaging) {
+          hasMoreMails = false;
+        } else {
+          mailEntries.clear();
+          currentMailPage = 1;
+          hasMoreMails = false;
+          unreadMailCount = 0;
+          totalMailCount = 0;
+          storage.DataCache.setUnreadMailCount(0);
+          await storage.DataCache.setCachedMailsRaw(conv.jsonEncode({
+            'unread': 0,
+            'total': 0,
+            'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
+            'entries': const [],
+          }));
+        }
+        return;
+      }
+
+      if (request.length < 20) {
+        hasMoreMails = false;
+      }
+
+      // Új olvasatlan üzenetek figyelése és egyszeri, izolátumok közötti szinkronizált értesítés küldése
+      if (!isPaging) {
+        await NotificationCoordinator.notifyIfNewMails(request);
+      }
+
+      if (isPaging) {
+        currentMailPage = targetPage;
+        final existingIds = mailEntries.map((m) => m.ID).toSet();
+        final newUnique = request.where((m) => !existingIds.contains(m.ID)).toList();
+        if (newUnique.isEmpty) {
+          hasMoreMails = false;
+        } else {
+          mailEntries.addAll(newUnique);
+        }
+      } else {
+        mailEntries = List<api.MailEntry>.from(request);
+        currentMailPage = 1;
+        hasMoreMails = request.length >= 20;
+      }
+
+      final nums = await api.MailRequest.getUnreadMessagesAndAllMessages();
+      final localUnread = mailEntries.where((m) => !m.isRead).length;
+      unreadMailCount = (nums.isNotEmpty && nums[0] > 0) ? nums[0] : localUnread;
+      totalMailCount = (nums.length > 1 && nums[1] > 0) ? nums[1] : mailEntries.length;
+
+      storage.DataCache.setUnreadMailCount(unreadMailCount);
+      await storage.DataCache.setCachedMailsRaw(conv.jsonEncode({
+        'unread': unreadMailCount,
+        'total': totalMailCount,
+        'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
+        'entries': mailEntries.map((e) => e.toString()).toList(),
+      }));
+    } catch (e) {
+      debugPrint("Hiba az üzenetek lekérésekor: $e");
+    } finally {
+      isLoadingMails = false;
+    }
   }
 
   Timer? _calendarTimer;
@@ -2676,12 +2733,18 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
       return;
     }
     _markbookDebounce = true;
+    if (markbookEntries.isEmpty && mounted) {
+      setState(() {
+        isLoadingMarkbook = true;
+      });
+    }
     try {
       await api.TermsRequest.getTerms(forceRefresh: true);
       await fetchMarkbook(forceOnline: true);
-      if (mounted) setupMarkbook();
     } finally {
+      isLoadingMarkbook = false;
       _markbookDebounce = false;
+      if (mounted) setupMarkbook();
     }
   }
 
@@ -3369,27 +3432,59 @@ class MarkbookPageWidget extends StatelessWidget{
                             child: Column(
                               mainAxisAlignment: MainAxisAlignment.start,
                               mainAxisSize: MainAxisSize.max,
-                              children: homePage.markbookList.isNotEmpty ? homePage.markbookList : <Widget>[
-                                Center(
-                                  child: SizedBox(
-                                    height: MediaQuery.of(context).size.width < MediaQuery.of(context).size.height ? MediaQuery.of(context).size.width * 0.10 : MediaQuery.of(context).size.height * 0.10,
-                                    width: MediaQuery.of(context).size.width < MediaQuery.of(context).size.height ? MediaQuery.of(context).size.width * 0.10 : MediaQuery.of(context).size.height * 0.10,
-                                    child: CircularProgressIndicator(
-                                    color: AppColors.getTheme().textColor,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 20),
-                                Text(
-                                  api.Generic.randomLoadingComment(storage.DataCache.getNeedFamilyFriendlyComments()!),
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                      color: AppColors.getTheme().textColor.withValues(alpha: .2),
-                                      fontWeight: FontWeight.w300,
-                                      fontSize: 10
-                                  ),
-                                )
-                              ]
+                              children: homePage.markbookList.isNotEmpty
+                                  ? homePage.markbookList
+                                  : (homePage.isLoadingMarkbook
+                                      ? <Widget>[
+                                          Center(
+                                            child: SizedBox(
+                                              height: MediaQuery.of(context).size.width < MediaQuery.of(context).size.height ? MediaQuery.of(context).size.width * 0.10 : MediaQuery.of(context).size.height * 0.10,
+                                              width: MediaQuery.of(context).size.width < MediaQuery.of(context).size.height ? MediaQuery.of(context).size.width * 0.10 : MediaQuery.of(context).size.height * 0.10,
+                                              child: CircularProgressIndicator(
+                                                color: AppColors.getTheme().textColor,
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(height: 20),
+                                          Text(
+                                            api.Generic.randomLoadingComment(storage.DataCache.getNeedFamilyFriendlyComments()!),
+                                            textAlign: TextAlign.center,
+                                            style: TextStyle(
+                                                color: AppColors.getTheme().textColor.withValues(alpha: .2),
+                                                fontWeight: FontWeight.w300,
+                                                fontSize: 10
+                                            ),
+                                          )
+                                        ]
+                                      : <Widget>[
+                                          const SizedBox(height: 28),
+                                          Center(
+                                            child: EmojiRichText(
+                                              text: AppStrings.getLanguagePack().markbookPage_Empty,
+                                              defaultStyle: TextStyle(
+                                                color: AppColors.getTheme().onPrimaryContainer,
+                                                fontWeight: FontWeight.w900,
+                                                fontSize: 22.0,
+                                              ),
+                                              emojiStyle: TextStyle(
+                                                color: AppColors.getTheme().onPrimaryContainer,
+                                                fontSize: 22.0,
+                                                fontFamily: "Noto Color Emoji",
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(height: 16),
+                                          ElevatedButton.icon(
+                                            onPressed: onRefresh,
+                                            icon: const Icon(Icons.refresh_rounded, size: 18),
+                                            label: const Text("Frissítés"),
+                                            style: ElevatedButton.styleFrom(
+                                              backgroundColor: AppColors.getTheme().primary,
+                                              foregroundColor: Colors.white,
+                                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                                            ),
+                                          ),
+                                        ])
                             ),
                           ),
                         ],

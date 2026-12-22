@@ -10,6 +10,8 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../API/api_coms.dart' as api;
 import '../MailElements/mail_element_widget.dart';
 import '../TimetableElements/timetable_element_widget.dart';
+import '../notifications.dart';
+import '../storage.dart' as storage;
 import 'emojirich_text.dart';
 
 typedef Callback = void Function(dynamic);
@@ -38,16 +40,25 @@ class PopupWidgetHandler{
     scrollController = linkedScroller.addAndGet();
   }
 
+  bool _closeCallbackFired = false;
   bool hasListener = false;
   VoidCallback? _closeBlurCallback;
 
+  void _fireCloseCallbackOnce() {
+    if (_closeCallbackFired) return;
+    _closeCallbackFired = true;
+    onCloseCallback?.call();
+  }
+
   static void doPopup(BuildContext context, {VoidCallback? blur, VoidCallback? closeBlur}){
-    if(_instance!._inUse || PopupWidgetHandler._hasPopupActive){
+    if(_instance == null || _instance!._inUse || PopupWidgetHandler._hasPopupActive){
       return;
     }
-    _instance!._closeBlurCallback = closeBlur;
+    final activeInstance = _instance!;
+    activeInstance._closeBlurCallback = closeBlur;
+    activeInstance._closeCallbackFired = false;
     PopupWidgetHandler._hasPopupActive = true;
-    _instance!._inUse = true;
+    activeInstance._inUse = true;
 
     if(blur == null){
       HomePageState.showBlurPopup(true);
@@ -58,9 +69,19 @@ class PopupWidgetHandler{
     AppHaptics.lightImpact();
 
     PackageInfo.fromPlatform().then((pinfo){
+      if (!context.mounted) {
+        activeInstance._inUse = false;
+        PopupWidgetHandler._hasPopupActive = false;
+        if (activeInstance._closeBlurCallback == null) {
+          HomePageState.showBlurPopup(false);
+        } else {
+          activeInstance._closeBlurCallback!();
+        }
+        return;
+      }
       Navigator.of(context).push(
           PageRouteBuilder(
-              pageBuilder: (context, anim, anim2) => PopupWidgetState(topPadding: MediaQuery.of(context).padding, mode: _instance!.mode, pinfo: pinfo),
+              pageBuilder: (context, anim, anim2) => PopupWidgetState(topPadding: MediaQuery.of(context).padding, mode: activeInstance.mode, pinfo: pinfo),
               opaque: false,
               barrierDismissible: true,
               transitionDuration: PopupWidgetHandler.animDuration,
@@ -71,6 +92,14 @@ class PopupWidgetHandler{
               }
           )
       );
+    }).catchError((_) {
+      activeInstance._inUse = false;
+      PopupWidgetHandler._hasPopupActive = false;
+      if (activeInstance._closeBlurCallback == null) {
+        HomePageState.showBlurPopup(false);
+      } else {
+        activeInstance._closeBlurCallback!();
+      }
     });
   }
 
@@ -79,28 +108,27 @@ class PopupWidgetHandler{
       PopupWidgetHandler._hasPopupActive = false;
       return;
     }
-    _instance!._inUse = false;
+    final activeInstance = _instance!;
+    activeInstance._inUse = false;
     PopupWidgetHandler._hasPopupActive = false;
-    if(_instance!.widgetAnimController != null){
-      _instance!.widgetAnimController!.reverse(from: 1).whenComplete((){
+    if(activeInstance.widgetAnimController != null){
+      activeInstance.widgetAnimController!.reverse(from: 1).whenComplete((){
         Future.delayed(Duration.zero, (){
-          if (Navigator.of(context).canPop()) {
+          if (context.mounted && Navigator.of(context).canPop()) {
             Navigator.of(context).pop();
           }
         });
       });
     }
 
-    if(_instance!._closeBlurCallback == null){
+    if(activeInstance._closeBlurCallback == null){
       HomePageState.showBlurPopup(false);
     }
     else{
-      _instance!._closeBlurCallback!();
+      activeInstance._closeBlurCallback!();
     }
 
-    if(PopupWidgetHandler._instance!.onCloseCallback != null){
-      PopupWidgetHandler._instance!.onCloseCallback!();
-    }
+    activeInstance._fireCloseCallbackOnce();
   }
 }
 
@@ -120,9 +148,27 @@ class PopupWidget extends State<PopupWidgetState> with TickerProviderStateMixin{
   late AnimationController popupController;
   late Animation<double> poppuAnimation;
 
+  late String _mailId;
+  late String _mailTitle;
+  late String _mailFallbackText;
+  bool _isMailMuted = false;
+
   @override
   void initState() {
     super.initState();
+    _mailId = MailPopupDisplayTexts.mailID;
+    _mailTitle = MailPopupDisplayTexts.title;
+    _mailFallbackText = MailPopupDisplayTexts.description.map((e) => e.toPlainText()).join();
+    if (widget.mode == 3 && _mailId.isNotEmpty) {
+      storage.DataCache.isMailConversationMuted(_mailId).then((muted) {
+        if (mounted) {
+          setState(() {
+            _isMailMuted = muted;
+          });
+        }
+      });
+    }
+
     SystemChrome.setSystemUIOverlayStyle(SystemUiOverlayStyle(
       statusBarIconBrightness: AppColors.isDarktheme() ? Brightness.light : Brightness.dark,
       systemNavigationBarColor: AppColors.getTheme().navbarNavibarColor,
@@ -137,7 +183,7 @@ class PopupWidget extends State<PopupWidgetState> with TickerProviderStateMixin{
       CurvedAnimation(
           parent: popupController, curve: Curves.easeInOutCubic),
     );
-    PopupWidgetHandler._instance!.widgetAnimController = popupController;
+    PopupWidgetHandler._instance?.widgetAnimController = popupController;
     popupController.forward(from: 0);
   }
 
@@ -146,7 +192,7 @@ class PopupWidget extends State<PopupWidgetState> with TickerProviderStateMixin{
     PopupWidgetHandler._hasPopupActive = false;
     if (PopupWidgetHandler._instance != null) {
       PopupWidgetHandler._instance!._inUse = false;
-      PopupWidgetHandler._instance!.onCloseCallback?.call();
+      PopupWidgetHandler._instance!._fireCloseCallbackOnce();
       if (PopupWidgetHandler._instance!._closeBlurCallback != null) {
         PopupWidgetHandler._instance!._closeBlurCallback!();
       } else {
@@ -162,12 +208,11 @@ class PopupWidget extends State<PopupWidgetState> with TickerProviderStateMixin{
   String? _loadedMailFutureId;
 
   Future<String> _getOrStartMailContentFuture() {
-    final mailId = MailPopupDisplayTexts.mailID;
-    if (_mailContentFuture == null || _loadedMailFutureId != mailId) {
-      _loadedMailFutureId = mailId;
+    if (_mailContentFuture == null || _loadedMailFutureId != _mailId) {
+      _loadedMailFutureId = _mailId;
       _mailContentFuture = api.MailRequest.getMailContent(
-        mailId,
-        MailPopupDisplayTexts.description.map((e) => e.toPlainText()).join(),
+        _mailId,
+        _mailFallbackText,
       );
     }
     return _mailContentFuture!;
@@ -175,10 +220,10 @@ class PopupWidget extends State<PopupWidgetState> with TickerProviderStateMixin{
 
   void _retryMailContentFuture() {
     setState(() {
-      _loadedMailFutureId = MailPopupDisplayTexts.mailID;
+      _loadedMailFutureId = _mailId;
       _mailContentFuture = api.MailRequest.getMailContent(
-        MailPopupDisplayTexts.mailID,
-        MailPopupDisplayTexts.description.map((e) => e.toPlainText()).join(),
+        _mailId,
+        _mailFallbackText,
       );
     });
   }
@@ -404,18 +449,55 @@ class PopupWidget extends State<PopupWidgetState> with TickerProviderStateMixin{
         return list;
 
       case 3:
-        list.add(EmojiRichText(
-          text: AppStrings.getLanguagePack().popup_case3_MessagesHeader,
-          defaultStyle: TextStyle(
-            color: AppColors.getTheme().textColor,
-            fontWeight: FontWeight.w500,
-            fontSize: 22.0,
-          ),
-          emojiStyle: TextStyle(
-              color: AppColors.getTheme().textColor,
-              fontSize: 19.0,
-              fontFamily: "Noto Color Emoji"
-          ),
+        list.add(Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Flexible(
+              child: EmojiRichText(
+                text: AppStrings.getLanguagePack().popup_case3_MessagesHeader,
+                defaultStyle: TextStyle(
+                  color: AppColors.getTheme().textColor,
+                  fontWeight: FontWeight.w500,
+                  fontSize: 22.0,
+                ),
+                emojiStyle: TextStyle(
+                  color: AppColors.getTheme().textColor,
+                  fontSize: 19.0,
+                  fontFamily: "Noto Color Emoji",
+                ),
+              ),
+            ),
+            if (_mailId.isNotEmpty) ...[
+              const SizedBox(width: 8),
+              IconButton(
+                tooltip: _isMailMuted
+                    ? 'Beszélgetés értesítéseinek visszakapcsolása'
+                    : 'Beszélgetés értesítéseinek némítása',
+                onPressed: () async {
+                  AppHaptics.lightImpact();
+                  final nowMuted = await storage.DataCache.toggleMailConversationMuted(_mailId);
+                  if (nowMuted) {
+                    await AppNotifications.cancelMailNotification(_mailId);
+                  }
+                  if (mounted) {
+                    setState(() {
+                      _isMailMuted = nowMuted;
+                    });
+                  }
+                  HomePageState.refreshMailsUI();
+                },
+                icon: Icon(
+                  _isMailMuted
+                      ? Icons.notifications_off_rounded
+                      : Icons.notifications_active_outlined,
+                  color: _isMailMuted
+                      ? AppColors.getTheme().textColor.withValues(alpha: 0.55)
+                      : AppColors.getTheme().primary,
+                  size: 21,
+                ),
+              ),
+            ],
+          ],
         ));
         list.add(const SizedBox(height: 3));
         list.add(Container(
@@ -426,7 +508,7 @@ class PopupWidget extends State<PopupWidgetState> with TickerProviderStateMixin{
 
         list.add(SelectableText.rich(
           TextSpan(
-            text: MailPopupDisplayTexts.title,
+            text: _mailTitle,
             style: TextStyle(
                 color: AppColors.getTheme().onPrimaryContainer,
                 fontWeight: FontWeight.w600,
@@ -495,15 +577,13 @@ class PopupWidget extends State<PopupWidgetState> with TickerProviderStateMixin{
         list.add(const SizedBox(height: 20));
         list.add(TextButton(
           onPressed: (){
-            if(!PopupWidgetHandler._instance!._inUse || !mounted){
+            if(PopupWidgetHandler._instance == null || !PopupWidgetHandler._instance!._inUse || !mounted){
               return;
             }
             PopupWidgetHandler._instance!.callback(null);
             PopupWidgetHandler.closePopup(context);
             AppHaptics.lightImpact();
-            Future.delayed(Duration.zero, ()async{
-              await api.MailRequest.setMailRead(MailPopupDisplayTexts.mailID);
-            });
+            unawaited(AppNotifications.cancelMailNotification(_mailId));
           },
           style: ButtonStyle(
             backgroundColor: WidgetStateProperty.all(AppColors.getTheme().textColor.withValues(alpha: .1)),

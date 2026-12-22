@@ -19,6 +19,7 @@ class MailElementWidget extends StatelessWidget {
   final int sendTime;
   final bool isRead;
   final String mailID;
+  final bool isMuted;
   final Function(MailElementWidget) callback;
 
   const MailElementWidget({
@@ -29,6 +30,7 @@ class MailElementWidget extends StatelessWidget {
     required this.sendTime,
     required this.isRead,
     required this.mailID,
+    this.isMuted = false,
     required this.callback,
   });
 
@@ -137,6 +139,14 @@ class MailElementWidget extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 8),
+                  if (isMuted) ...[
+                    Icon(
+                      Icons.notifications_off_outlined,
+                      size: 14 * fontScale,
+                      color: theme.textColor.withValues(alpha: 0.5),
+                    ),
+                    const SizedBox(width: 5),
+                  ],
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
                     decoration: BoxDecoration(

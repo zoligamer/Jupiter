@@ -6,6 +6,7 @@ import '../haptics.dart';
 import '../language.dart';
 import '../storage.dart' as storage;
 import '../Widgets/widget_data_service.dart';
+import 'main_page.dart';
 
 class OfferedGradesPage extends StatefulWidget {
   const OfferedGradesPage({super.key});
@@ -117,6 +118,13 @@ class _OfferedGradesPageState extends State<OfferedGradesPage> {
 
   Future<void> _confirmAndRespond(OfferedGradeItem item, bool accept) async {
     if (_submittingId != null) return;
+    if (!accept && !OfferedGradesRequest.isRejectionContractVerified) {
+      Fluttertoast.showToast(
+        msg: 'Az elutasítás API-végpontja nincs ellenőrizve a jelenlegi Burp-logokban, így biztonsági okokból nem küldünk spekulatív kérést.',
+        toastLength: Toast.LENGTH_LONG,
+      );
+      return;
+    }
     final lang = AppStrings.getLanguagePack();
     final theme = AppColors.getTheme();
 
@@ -169,30 +177,38 @@ class _OfferedGradesPageState extends State<OfferedGradesPage> {
       _submittingId = item.id;
     });
 
-    final res = await OfferedGradesRequest.acceptOrRejectOfferedGrade(
-      indexLineEntryId: item.id,
-      accept: accept,
-    );
+    ({OfferedGradeItem? updated, String? errorMessage}) res = (updated: null, errorMessage: null);
+    try {
+      res = accept
+          ? await OfferedGradesRequest.acceptOfferedGrade(item.id)
+          : await OfferedGradesRequest.acceptOrRejectOfferedGrade(
+              indexLineEntryId: item.id,
+              accept: false,
+            );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _submittingId = null;
+          if (res.updated != null) {
+            final idx = _items.indexWhere((e) => e.id == item.id);
+            if (idx != -1) {
+              _items[idx] = res.updated!;
+            } else {
+              _items.insert(0, res.updated!);
+            }
+          }
+        });
+      }
+    }
 
     if (!mounted) return;
-
-    setState(() {
-      _submittingId = null;
-      if (res.updated != null) {
-        final idx = _items.indexWhere((e) => e.id == item.id);
-        if (idx != -1) {
-          _items[idx] = res.updated!;
-        } else {
-          _items.insert(0, res.updated!);
-        }
-      }
-    });
 
     if (res.updated != null) {
       Fluttertoast.showToast(
         msg: accept ? lang.offeredGrades_ActionSuccessAccepted : lang.offeredGrades_ActionSuccessRejected,
       );
       await WidgetDataService.updateAllWidgets();
+      await HomePageState.refreshMarkbookFromExternal();
       await _fetchData(isRefresh: true);
     } else {
       Fluttertoast.showToast(
@@ -605,30 +621,42 @@ class _OfferedGradesPageState extends State<OfferedGradesPage> {
             Row(
               children: [
                 Expanded(
-                  child: OutlinedButton(
-                    onPressed: _submittingId != null ? null : () => _confirmAndRespond(item, false),
-                    style: OutlinedButton.styleFrom(
-                      minimumSize: const Size(0, 42),
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                      side: BorderSide(color: theme.errorRed.withValues(alpha: 0.7)),
-                      foregroundColor: theme.errorRed,
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(Icons.close_rounded, size: 17),
-                        const SizedBox(width: 5),
-                        Flexible(
-                          child: Text(
-                            lang.offeredGrades_Reject,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
-                          ),
+                  child: Tooltip(
+                    message: OfferedGradesRequest.isRejectionContractVerified
+                        ? lang.offeredGrades_Reject
+                        : 'Elutasítás API-végpont még nem ellenőrzött',
+                    child: OutlinedButton(
+                      onPressed: (_submittingId != null || !OfferedGradesRequest.isRejectionContractVerified)
+                          ? null
+                          : () => _confirmAndRespond(item, false),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(0, 42),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                        side: BorderSide(
+                          color: OfferedGradesRequest.isRejectionContractVerified
+                              ? theme.errorRed.withValues(alpha: 0.7)
+                              : theme.textColor.withValues(alpha: 0.25),
                         ),
-                      ],
+                        foregroundColor: theme.errorRed,
+                        disabledForegroundColor: theme.textColor.withValues(alpha: 0.45),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.close_rounded, size: 17),
+                          const SizedBox(width: 5),
+                          Flexible(
+                            child: Text(
+                              lang.offeredGrades_Reject,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),

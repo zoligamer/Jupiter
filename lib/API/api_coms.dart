@@ -72,6 +72,8 @@ const debug = _DebugLogger();
     static const String OFFERED_GRADES_LIST_URL = "/api/OfferedGrades/GetOfferedGrades";
     static const String OFFERED_GRADE_DETAILS_URL = "/api/OfferedGrades/GetOfferedGradeDetails";
     static const String OFFERED_GRADE_ACTION_URL = "/api/OfferedGrades/AcceptOrRejectOfferedGrade";
+    static const String SUBJECT_DETAILS_URL = "/api/SubjectCourse/GetSubjectDetails";
+    static const String SUBJECT_RESULTS_LIST_URL = "/api/SubjectCourse/GetSubjectResultsList";
     static const String PACK_URL_PREFIX = 'https://raw.githubusercontent.com/zoligamer/Jupiter/';
     /// Packs feed the UI directly, so only this repository is trusted.
     static bool isTrustedPackUrl(String url) => url.startsWith(PACK_URL_PREFIX);
@@ -268,8 +270,13 @@ const debug = _DebugLogger();
               APISession.logout();
               _reloginFailures = 0;
               return;
-            } else {
+            } else if (result == 1) {
               _reloginFailures = 0;
+            } else if (result == 2) {
+              // 2FA required — stop automatic background retries until user logs in interactively
+              _reloginFailures = 3;
+            } else {
+              _reloginFailures++;
             }
           }
         }
@@ -1632,6 +1639,166 @@ class CalendarRequest {
   }
 
 class MarkbookRequest{
+  /// Executes async work across [items] with at most [maxConcurrency] in-flight calls.
+  static Future<List<R>> _mapWithConcurrency<T, R>(
+    List<T> items,
+    int maxConcurrency,
+    Future<R> Function(T item) task,
+  ) async {
+    if (items.isEmpty) return <R>[];
+    final results = List<R?>.filled(items.length, null);
+    int nextIndex = 0;
+
+    Future<void> worker() async {
+      while (true) {
+        final current = nextIndex;
+        if (current >= items.length) return;
+        nextIndex++;
+        results[current] = await task(items[current]);
+      }
+    }
+
+    final workerCount = min(maxConcurrency, items.length);
+    await Future.wait(List.generate(workerCount, (_) => worker()));
+    return results.cast<R>();
+  }
+
+  /// Parses a modern Neptun `GetSubjectDetails` response payload (`data`) into a [Subject] update.
+  /// Verified against `EXAM-SIGNUP/correct-grades-display.txt`.
+  @visibleForTesting
+  static Subject applySubjectDetailsJson(Subject base, Map<String, dynamic> data) {
+    bool isCompleted = base.completed || data['isCompleted'] == true;
+    int grade = base.grade;
+    int failState = base.failState;
+    int credit = (data['credit'] as num?)?.toInt() ?? base.credit;
+    String? resultName = base.resultName;
+    String? statusText = base.statusText;
+    String? requirementType = (data['requirementType']?.toString().trim().isNotEmpty == true)
+        ? data['requirementType'].toString().trim()
+        : base.requirementType;
+    bool? hasPassed = base.hasPassed;
+
+    final subjectStatus = data['subjectStatus'];
+    if (subjectStatus is Map) {
+      if (subjectStatus['isCompleted'] == true) {
+        isCompleted = true;
+      }
+      if (subjectStatus['isRequirementNotCompleted'] == true) {
+        failState = 1;
+        isCompleted = false;
+      }
+      final st = subjectStatus['statusText']?.toString().trim();
+      if (st != null && st.isNotEmpty) {
+        statusText = st;
+        final stLow = st.toLowerCase();
+        if (stLow.contains('nem teljes') || stLow.contains('megtagad')) {
+          failState = 1;
+          isCompleted = false;
+        }
+      }
+    }
+
+    final subjectResult = data['subjectResult'];
+    if (subjectResult is Map) {
+      final rawName = subjectResult['resultName']?.toString().trim();
+      if (rawName != null && rawName.isNotEmpty) {
+        resultName = rawName;
+      }
+      final rawVal = subjectResult['resultValue'];
+      final int? parsedVal = (rawVal as num?)?.toInt();
+      if (parsedVal != null && parsedVal >= 1 && parsedVal <= 5) {
+        grade = parsedVal;
+      } else if (rawName != null && rawName.isNotEmpty) {
+        // Keep null resultValue (e.g. "Aláírva") as grade 0 so UI displays signed state instead of a fake 5.
+        final numericFromText = _parseNumericGradeText(rawName);
+        if (numericFromText > 0) {
+          grade = numericFromText;
+        }
+      }
+
+      if (subjectResult['passed'] is bool) {
+        hasPassed = subjectResult['passed'] as bool;
+        if (hasPassed == false) {
+          failState = 1;
+          isCompleted = false;
+        }
+      }
+      if (grade == 1) {
+        failState = 1;
+        isCompleted = false;
+      }
+    }
+
+    return Subject(
+      isCompleted,
+      credit,
+      base.name,
+      base.id,
+      grade,
+      failState,
+      subjectId: base.subjectId ?? data['subjectId']?.toString(),
+      termId: base.termId ?? data['termId']?.toString(),
+      subjectCode: base.subjectCode ?? data['subjectCode']?.toString(),
+      resultName: resultName,
+      statusText: statusText,
+      requirementType: requirementType,
+      hasPassed: hasPassed,
+    );
+  }
+
+  /// Fetches real subject details (`subjectResult`, `subjectStatus`) from the verified
+  /// `GET /api/SubjectCourse/GetSubjectDetails?subjectId=...&termId=...` endpoint.
+  static Future<Map<String, dynamic>?> getSubjectDetailsRaw({
+    required String subjectId,
+    required String termId,
+    String? bearerToken,
+  }) async {
+    if (!storage.DataCache.getIsModernApi() || subjectId.isEmpty || termId.isEmpty) {
+      return null;
+    }
+    try {
+      final token = (bearerToken != null && bearerToken.isNotEmpty)
+          ? bearerToken
+          : await _APIRequest.getSafeAccessToken();
+      final baseUrl = storage.DataCache.getInstituteUrl() ?? '';
+      final url = Uri.parse(
+        '$baseUrl${URLs.SUBJECT_DETAILS_URL}?subjectId=${Uri.encodeQueryComponent(subjectId)}&termId=${Uri.encodeQueryComponent(termId)}',
+      );
+      final responseRaw = await _APIRequest.getRequest(url, bearerToken: token);
+      final decoded = conv.json.decode(responseRaw);
+      if (decoded is Map && decoded['ErrorMessage'] == null && decoded['data'] is Map) {
+        return Map<String, dynamic>.from(decoded['data'] as Map);
+      }
+    } catch (e) {
+      debug.log('Hiba a tárgy részletek lekérésekor ($subjectId): $e');
+    }
+    return null;
+  }
+
+  /// Fetches the full grade/signature history from the verified
+  /// `GET /api/SubjectCourse/GetSubjectResultsList?request.subjectId=...` endpoint.
+  static Future<List<Map<String, dynamic>>?> getSubjectResultsList(String subjectId) async {
+    if (!storage.DataCache.getIsModernApi() || subjectId.isEmpty) return null;
+    try {
+      final token = await _APIRequest.getSafeAccessToken();
+      final baseUrl = storage.DataCache.getInstituteUrl() ?? '';
+      final url = Uri.parse(
+        '$baseUrl${URLs.SUBJECT_RESULTS_LIST_URL}?request.subjectId=${Uri.encodeQueryComponent(subjectId)}',
+      );
+      final responseRaw = await _APIRequest.getRequest(url, bearerToken: token);
+      final decoded = conv.json.decode(responseRaw);
+      if (decoded is Map && decoded['ErrorMessage'] == null && decoded['data'] is List) {
+        return (decoded['data'] as List)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+      }
+    } catch (e) {
+      debug.log('Hiba a tárgy eredmények lekérésekor ($subjectId): $e');
+    }
+    return null;
+  }
+
   static Future<List<Subject>?> getMarkbookSubjects({String? termId}) async{
     if(storage.DataCache.getIsDemoAccount()!){
       return <Subject>[
@@ -1642,18 +1809,19 @@ class MarkbookRequest{
     else if(storage.DataCache.getHasICSFile() ?? false){ return []; }
 
     final activeTermId = termId ?? storage.DataCache.getSelectedTermId();
+    final bool hasExplicitTerm = activeTermId != null && activeTermId.trim().isNotEmpty;
 
     // --- MODERN API ÁG (Közvetlen és gyors feldolgozás) ---
     if (storage.DataCache.getIsModernApi()) {
       try {
-        final token = storage.DataCache.getAccessToken();
+        final token = await _APIRequest.getSafeAccessToken();
         String baseUrl = storage.DataCache.getInstituteUrl() ?? '';
 
         // 1. Resolve term GUID
         List<Term> terms = await TermsRequest.getTerms();
         String effectiveTermGuid = '';
 
-        if (activeTermId != null && activeTermId.isNotEmpty) {
+        if (hasExplicitTerm) {
           for (var t in terms) {
             if (t.id == activeTermId || t.termName == activeTermId || t.termName == storage.DataCache.getSelectedTermName()) {
               effectiveTermGuid = t.id;
@@ -1678,7 +1846,7 @@ class MarkbookRequest{
           final subjectsUrlBase = "$baseUrl/api/TakenSubjects?request.termId=$effectiveTermGuid&sortAndPage.subjectName=asc";
           final paged = await _APIRequest.fetchAllPagedData(
             subjectsUrlBase,
-            bearerToken: token ?? "",
+            bearerToken: token,
             pageSize: 50,
             itemKeyBuilder: (m) => '${m['indexLineId'] ?? ''}|${m['subjectCode'] ?? ''}',
           );
@@ -1686,20 +1854,21 @@ class MarkbookRequest{
           if (paged.items.isNotEmpty) rawData = paged.items;
         }
 
-        // B) Ha a TakenSubjects üres vagy nincs találat, végigpróbáljuk az összes többi félévet
-        if (rawData == null || (rawData is List && rawData.isEmpty)) {
+        // B) Ha nincs explicit kiválasztott félév és az első üres volt, végigpróbáljuk a többi félévet
+        if (!hasExplicitTerm && (rawData == null || (rawData is List && rawData.isEmpty))) {
           for (var t in terms) {
             if (t.id == effectiveTermGuid) continue;
             final altBase = "$baseUrl/api/TakenSubjects?request.termId=${t.id}&sortAndPage.subjectName=asc";
             final paged = await _APIRequest.fetchAllPagedData(
               altBase,
-              bearerToken: token ?? "",
+              bearerToken: token,
               pageSize: 50,
               itemKeyBuilder: (m) => '${m['indexLineId'] ?? ''}|${m['subjectCode'] ?? ''}',
             );
             if (paged.succeeded) anyApiSuccess = true;
             if (paged.items.isNotEmpty) {
               rawData = paged.items;
+              effectiveTermGuid = t.id;
               break;
             }
           }
@@ -1710,12 +1879,12 @@ class MarkbookRequest{
           final termParams = effectiveTermGuid.isNotEmpty ? "?request.termId=$effectiveTermGuid&sortAndPage.subjectName=asc" : "?sortAndPage.subjectName=asc";
           try {
             final regUrl = Uri.parse("$baseUrl/api/RegisteredCourses/GetRegisteredCourses$termParams");
-            final regResponse = await _APIRequest.getRequest(regUrl, bearerToken: token ?? "");
+            final regResponse = await _APIRequest.getRequest(regUrl, bearerToken: token);
             final regDecoded = conv.json.decode(regResponse);
             if (regDecoded is Map && regDecoded.containsKey('data')) {
               anyApiSuccess = true;
             }
-            if (regDecoded['data'] != null && regDecoded['data'] is List && (regDecoded['data'] as List).isNotEmpty) {
+            if (regDecoded is Map && regDecoded['data'] is List && (regDecoded['data'] as List).isNotEmpty) {
               rawData = regDecoded['data'];
             }
           } catch (_) {}
@@ -1723,20 +1892,23 @@ class MarkbookRequest{
 
         // D) Próbálkozás az Advancement/GetStudentTakenSubjectsByTerm végponttal (Semmelweis és modern Neptun előrehaladási modul)
         if (rawData == null || (rawData is List && rawData.isEmpty)) {
-          final termGuidsToTry = [
-            if (effectiveTermGuid.isNotEmpty) effectiveTermGuid,
-            ...terms.map((t) => t.id).where((id) => id != effectiveTermGuid),
-          ];
+          final termGuidsToTry = hasExplicitTerm
+              ? <String>[if (effectiveTermGuid.isNotEmpty) effectiveTermGuid]
+              : <String>[
+                  if (effectiveTermGuid.isNotEmpty) effectiveTermGuid,
+                  ...terms.map((t) => t.id).where((id) => id != effectiveTermGuid),
+                ];
           for (final tId in termGuidsToTry) {
             try {
               final advUrl = Uri.parse("$baseUrl/api/Advancement/GetStudentTakenSubjectsByTerm?termId=$tId");
-              final advRes = await _APIRequest.getRequest(advUrl, bearerToken: token ?? "");
+              final advRes = await _APIRequest.getRequest(advUrl, bearerToken: token);
               final advDecoded = conv.json.decode(advRes);
               if (advDecoded is Map && advDecoded.containsKey('data')) {
                 anyApiSuccess = true;
               }
-              if (advDecoded['data'] != null && advDecoded['data'] is List && (advDecoded['data'] as List).isNotEmpty) {
+              if (advDecoded is Map && advDecoded['data'] is List && (advDecoded['data'] as List).isNotEmpty) {
                 rawData = advDecoded['data'];
+                effectiveTermGuid = tId;
                 break;
               }
             } catch (_) {}
@@ -1748,12 +1920,12 @@ class MarkbookRequest{
           try {
             final termParam = effectiveTermGuid.isNotEmpty ? "?request.termId=$effectiveTermGuid" : "";
             final fbUrl = Uri.parse("$baseUrl/api/TakenSubjects/GetTakenSubjects$termParam");
-            final fbRes = await _APIRequest.getRequest(fbUrl, bearerToken: token ?? "");
+            final fbRes = await _APIRequest.getRequest(fbUrl, bearerToken: token);
             final fbDecoded = conv.json.decode(fbRes);
             if (fbDecoded is Map && fbDecoded.containsKey('data')) {
               anyApiSuccess = true;
             }
-            if (fbDecoded['data'] != null && fbDecoded['data'] is List && (fbDecoded['data'] as List).isNotEmpty) {
+            if (fbDecoded is Map && fbDecoded['data'] is List && (fbDecoded['data'] as List).isNotEmpty) {
               rawData = fbDecoded['data'];
             }
           } catch (_) {}
@@ -1768,53 +1940,101 @@ class MarkbookRequest{
         if (rawData != null && rawData is List) {
           for (var item in rawData) {
             if (item is! Map) continue;
-            String subjectName = item['subjectName'] ?? item['name'] ?? item['subjectCode'] ?? 'Ismeretlen tárgy';
-            String subjectCode = item['subjectCode']?.toString() ?? subjectName;
-            int credit = (item['subjectCredit'] as num?)?.toInt() ?? (item['credit'] as num?)?.toInt() ?? 0;
-            
+            final String subjectName = (item['subjectName'] ?? item['name'] ?? item['subjectCode'] ?? 'Ismeretlen tárgy').toString();
+            final String subjectCode = item['subjectCode']?.toString() ?? subjectName;
+            final String? subjectId = item['subjectId']?.toString();
+            final String? itemTermId = item['termId']?.toString() ?? (effectiveTermGuid.isNotEmpty ? effectiveTermGuid : null);
+            final String? reqType = item['requirementType']?.toString().trim();
+            final int credit = (item['subjectCredit'] as num?)?.toInt() ?? (item['credit'] as num?)?.toInt() ?? 0;
+
             bool isCompleted = item['completed'] == true || item['isCompleted'] == true || item['passed'] == true;
             int grade = (item['grade'] as num?)?.toInt() ?? (item['resultValue'] as num?)?.toInt() ?? 0;
             int failState = 0;
+            String? resultName;
+            String? statusText;
 
-            if (item['uiDisplayState'] != null && item['uiDisplayState'] is Map) {
-              final ui = item['uiDisplayState'];
-              int uiType = (ui['type'] as num?)?.toInt() ?? 0;
+            if (item['uiDisplayState'] is Map) {
+              final ui = item['uiDisplayState'] as Map;
+              final int uiType = (ui['type'] as num?)?.toInt() ?? 0;
               if (uiType == 1) {
                 isCompleted = true;
               }
-              if (ui['reasons'] != null && ui['reasons'] is List) {
-                for (var r in ui['reasons']) {
-                  final rStr = r.toString().toLowerCase();
+              if (ui['reasons'] is List) {
+                final reasons = (ui['reasons'] as List).map((r) => r.toString()).toList();
+                if (reasons.isNotEmpty) {
+                  statusText = reasons.join(', ');
+                }
+                for (final r in reasons) {
+                  final rStr = r.toLowerCase();
                   if (rStr.contains('teljesített') || rStr.contains('aláírva')) {
                     isCompleted = true;
                   }
                   if (rStr.contains('megtagadva') || rStr.contains('nem teljesített')) {
                     failState = 1;
+                    isCompleted = false;
                   }
-                  final parsedG = parseTextToGrade(r.toString());
+                  final parsedG = _parseNumericGradeText(r);
                   if (parsedG > 0) {
                     grade = parsedG;
+                    resultName = r;
                   }
                 }
               }
             }
 
-            if (isCompleted && grade == 0) {
-              grade = 5;
-            }
-
+            // NOTE: Never fabricate a hardcoded grade (e.g. 5) when TakenSubjects omits resultValue.
+            // Real grades are fetched from /api/SubjectCourse/GetSubjectDetails below.
             if (modernSubjectsMap.containsKey(subjectCode)) {
               final existing = modernSubjectsMap[subjectCode]!;
               if (isCompleted) existing.completed = true;
               if (grade > existing.grade) existing.grade = grade;
               if (credit > existing.credit) existing.credit = credit;
               if (failState > existing.failState) existing.failState = failState;
+              existing.subjectId ??= (subjectId != null && subjectId.isNotEmpty) ? subjectId : null;
+              existing.termId ??= (itemTermId != null && itemTermId.isNotEmpty) ? itemTermId : null;
+              existing.resultName ??= resultName;
+              existing.statusText ??= statusText;
+              existing.requirementType ??= reqType;
             } else {
-              modernSubjectsMap[subjectCode] = Subject(isCompleted, credit, subjectName, 0, grade, failState);
+              modernSubjectsMap[subjectCode] = Subject(
+                isCompleted,
+                credit,
+                subjectName,
+                0,
+                grade,
+                failState,
+                subjectId: (subjectId != null && subjectId.isNotEmpty) ? subjectId : null,
+                termId: (itemTermId != null && itemTermId.isNotEmpty) ? itemTermId : null,
+                subjectCode: subjectCode,
+                resultName: resultName,
+                statusText: statusText,
+                requirementType: reqType,
+              );
             }
           }
         }
-        return modernSubjectsMap.values.toList();
+
+        final subjects = modernSubjectsMap.values.toList();
+        // Enrich subjects with real backend grades via GetSubjectDetails (bounded concurrency = 4)
+        final enriched = await _mapWithConcurrency<Subject, Subject>(
+          subjects,
+          4,
+          (subj) async {
+            final sid = subj.subjectId;
+            final tid = subj.termId;
+            if (subj.grade > 0 || sid == null || sid.isEmpty || tid == null || tid.isEmpty) {
+              return subj;
+            }
+            final details = await getSubjectDetailsRaw(
+              subjectId: sid,
+              termId: tid,
+              bearerToken: token,
+            );
+            if (details == null) return subj;
+            return applySubjectDetailsJson(subj, details);
+          },
+        );
+        return enriched;
       } catch (e) {
         debug.log("Hiba a modern tárgyak lekérésekor: $e");
         return null;
@@ -1877,6 +2097,35 @@ class MarkbookRequest{
     return best;
   }
 
+  static int _parseNumericGradeText(String gradeTxt) {
+    final regex = RegExp(r'(elégtelen|elégséges|közepes|jó|jeles)');
+    final matches = regex.allMatches(gradeTxt.toLowerCase());
+    if (matches.isEmpty) return 0;
+
+    int latest = 0;
+    for (final match in matches) {
+      final result = (match.group(1) ?? '').trim().toLowerCase();
+      switch (result) {
+        case 'jeles':
+          latest = 5;
+          break;
+        case 'jó':
+          latest = 4;
+          break;
+        case 'közepes':
+          latest = 3;
+          break;
+        case 'elégséges':
+          latest = 2;
+          break;
+        case 'elégtelen':
+          latest = 1;
+          break;
+      }
+    }
+    return latest;
+  }
+
   static int parseTextToGrade(String gradeTxt){
     RegExp regex = RegExp(r'(elégtelen|elégséges|közepes|jó|jeles|megfelelt)');
     final matches = regex.allMatches(gradeTxt.toLowerCase());
@@ -1914,7 +2163,7 @@ class MarkbookRequest{
 
     if (storage.DataCache.getIsModernApi()) {
       try {
-        final token = storage.DataCache.getAccessToken();
+        final token = await _APIRequest.getSafeAccessToken();
         String baseUrl = storage.DataCache.getInstituteUrl() ?? '';
         final urlsToTry = [
           "$baseUrl/api/dashboard/creditprogress",
@@ -1925,7 +2174,7 @@ class MarkbookRequest{
         for (final urlStr in urlsToTry) {
           try {
             final url = Uri.parse(urlStr);
-            final responseRaw = await _APIRequest.getRequest(url, bearerToken: token ?? "");
+            final responseRaw = await _APIRequest.getRequest(url, bearerToken: token);
             final decoded = conv.json.decode(responseRaw);
             if (decoded != null && decoded['data'] != null) {
               final data = decoded['data'];
@@ -2044,10 +2293,10 @@ class CashinRequest{
   static Future<List<Map<String, dynamic>>> getScholarshipPayments() async {
     if (storage.DataCache.getIsModernApi()) {
       try {
-        final token = storage.DataCache.getAccessToken();
+        final token = await _APIRequest.getSafeAccessToken();
         String baseUrl = storage.DataCache.getInstituteUrl() ?? '';
         final url = Uri.parse("$baseUrl/api/Scholarship/GetScholarshipPayments?sortAndPage.firstRow=0&sortAndPage.lastRow=100&sortAndPage.termId=desc");
-        final responseRaw = await _APIRequest.getRequest(url, bearerToken: token ?? "");
+        final responseRaw = await _APIRequest.getRequest(url, bearerToken: token);
         final decoded = conv.json.decode(responseRaw);
         if (decoded['data'] != null && decoded['data'] is List) {
           return List<Map<String, dynamic>>.from(decoded['data']);
@@ -2073,13 +2322,13 @@ class CashinRequest{
 
     if (storage.DataCache.getIsModernApi()) {
       try {
-        final token = storage.DataCache.getAccessToken();
+        final token = await _APIRequest.getSafeAccessToken();
         String baseUrl = storage.DataCache.getInstituteUrl() ?? '';
 
         final txUrl = Uri.parse("$baseUrl/api/Transactions/GetStudentPreviousTransactions?sortAndPage.firstRow=0&sortAndPage.lastRow=100&sortAndPage.transferDate=desc");
 
         final results = await Future.wait([
-          _APIRequest.getRequest(txUrl, bearerToken: token ?? ""),
+          _APIRequest.getRequest(txUrl, bearerToken: token),
           getScholarshipPayments(),
           getCollectiveInvoiceBalance(),
         ]);
@@ -2264,10 +2513,10 @@ class CashinRequest{
     }
     if (storage.DataCache.getIsModernApi()) {
       try {
-        final token = storage.DataCache.getAccessToken();
+        final token = await _APIRequest.getSafeAccessToken();
         String baseUrl = storage.DataCache.getInstituteUrl() ?? '';
         final url = Uri.parse("$baseUrl/api/FinancialDataDashboard/GetCollectiveInvoices");
-        final responseRaw = await _APIRequest.getRequest(url, bearerToken: token ?? "");
+        final responseRaw = await _APIRequest.getRequest(url, bearerToken: token);
         final decoded = conv.json.decode(responseRaw);
         if (decoded['data'] != null && decoded['data'] is List && (decoded['data'] as List).isNotEmpty) {
           final first = decoded['data'][0];
@@ -2425,6 +2674,8 @@ class PeriodsRequest{
 }
 
 class MailRequest{
+  static final Set<String> _markingReadInFlight = <String>{};
+
   static Future<int> getUnreadMessageCount() async {
     if (storage.DataCache.getIsDemoAccount()!) {
       await storage.DataCache.setUnreadMailCount(1);
@@ -2432,12 +2683,12 @@ class MailRequest{
     }
     if (storage.DataCache.getIsModernApi()) {
       try {
-        final token = storage.DataCache.getAccessToken();
+        final token = await _APIRequest.getSafeAccessToken();
         String baseUrl = storage.DataCache.getInstituteUrl() ?? '';
         final url = Uri.parse("$baseUrl/api/Message/GetUnreadedMessagesCount");
-        final responseRaw = await _APIRequest.getRequest(url, bearerToken: token ?? "");
+        final responseRaw = await _APIRequest.getRequest(url, bearerToken: token);
         final decoded = conv.json.decode(responseRaw);
-        if (decoded['data'] != null && decoded['data']['count'] != null) {
+        if (decoded is Map && decoded['data'] is Map && decoded['data']['count'] != null) {
           int count = (decoded['data']['count'] as num).toInt();
           await storage.DataCache.setUnreadMailCount(count);
           return count;
@@ -2493,20 +2744,31 @@ class MailRequest{
         final responseRaw = await _APIRequest.getRequest(url, bearerToken: token);
         final decoded = conv.json.decode(responseRaw);
 
-        if (decoded is! Map || decoded['ErrorMessage'] != null || decoded['data'] == null || decoded['data']['receivedMessages'] == null) {
+        if (decoded is! Map || decoded['ErrorMessage'] != null || decoded['data'] == null || decoded['data']['receivedMessages'] is! List) {
           return null;
         }
         List<MailEntry> modernMails = [];
-        for (var item in decoded['data']['receivedMessages']) {
+        for (var item in (decoded['data']['receivedMessages'] as List)) {
+          if (item is! Map) continue;
+          final rawId = item['messageId']?.toString().trim() ?? '';
+          if (rawId.isEmpty) continue;
+          final rawDate = item['lastPostDate']?.toString();
+          final parsedDateMs = rawDate != null ? (DateTime.tryParse(rawDate)?.millisecondsSinceEpoch ?? 0) : 0;
+          final unreadCount = (item['unreadedPostCount'] as num?)?.toInt() ?? 0;
+          final detail = item['detail']?.toString().trim();
           modernMails.add(MailEntry(
-            item['subject'] ?? "Nincs tárgy",
-            (item['detail']?.toString().isNotEmpty == true)
-                ? item['detail'].toString()
+            (item['subject']?.toString().trim().isNotEmpty == true)
+                ? item['subject'].toString()
+                : "Nincs tárgy",
+            (detail != null && detail.isNotEmpty)
+                ? detail
                 : "A szöveg letöltéséhez kattints ide...",
-            item['senderName'] ?? "Ismeretlen",
-            DateTime.parse(item['lastPostDate']).millisecondsSinceEpoch,
-            item['unreadedPostCount'] == 0,
-            item['messageId'].toString(),
+            (item['senderName']?.toString().trim().isNotEmpty == true)
+                ? item['senderName'].toString()
+                : (item['isSystemMessage'] == true ? "Rendszerüzenet" : "Ismeretlen"),
+            parsedDateMs,
+            unreadCount == 0,
+            rawId,
           ));
         }
         return modernMails;
@@ -2559,49 +2821,87 @@ class MailRequest{
     return sanitised.trim();
   }
 
-  static Future<bool> setMailRead(String id, {String? postId}) async {
+  static Future<bool> setMailRead(String id, {String? postId, List<String>? knownUnreadPostIds}) async {
+    final trimmedId = id.trim();
+    if (trimmedId.isEmpty) return false;
     if (storage.DataCache.getIsDemoAccount() ?? false) {
+      await storage.DataCache.markMailIdReadInCache(trimmedId);
+      await storage.DataCache.ensureMailIdsClaimed([trimmedId]);
       return true;
     }
-    if (storage.DataCache.getIsModernApi()) {
-      try {
-        final token = storage.DataCache.getAccessToken();
-        String baseUrl = storage.DataCache.getInstituteUrl() ?? '';
-        final targetPostIds = <String>[];
-        if (postId != null && postId.isNotEmpty) {
-          targetPostIds.add(postId);
+    if (!storage.DataCache.getIsModernApi()) {
+      return false;
+    }
+    if (_markingReadInFlight.contains(trimmedId)) {
+      return true;
+    }
+    _markingReadInFlight.add(trimmedId);
+    try {
+      final token = await _APIRequest.getSafeAccessToken();
+      String baseUrl = storage.DataCache.getInstituteUrl() ?? '';
+      final targetPostIds = <String>[];
+      if (postId != null && postId.trim().isNotEmpty) {
+        targetPostIds.add(postId.trim());
+      }
+      if (knownUnreadPostIds != null) {
+        for (final pid in knownUnreadPostIds) {
+          final clean = pid.trim();
+          if (clean.isNotEmpty && !targetPostIds.contains(clean)) {
+            targetPostIds.add(clean);
+          }
         }
+      }
 
-        final postsUrl = Uri.parse("$baseUrl/api/Messages/$id/Posts?messageId=$id");
-        String postsRaw = await _APIRequest.getRequest(postsUrl, bearerToken: token ?? "");
+      if (targetPostIds.isEmpty) {
+        // Verified endpoint from Burp log (message-makeitread.txt): GET /api/Messages/{id}/Posts
+        final postsUrl = Uri.parse("$baseUrl/api/Messages/$trimmedId/Posts");
+        final postsRaw = await _APIRequest.getRequest(postsUrl, bearerToken: token);
         final postsDecoded = conv.json.decode(postsRaw);
-        if (postsDecoded['data'] != null && postsDecoded['data']['posts'] != null) {
-          final postsList = postsDecoded['data']['posts'] as List<dynamic>;
-          for (var p in postsList) {
-            final pid = p['postId']?.toString();
-            if (pid != null && (p['isRead'] == false || targetPostIds.isEmpty)) {
+        if (postsDecoded is! Map || postsDecoded['ErrorMessage'] != null) {
+          return false;
+        }
+        final postsData = postsDecoded['data'];
+        if (postsData is Map && postsData['posts'] is List) {
+          final postsList = postsData['posts'] as List<dynamic>;
+          for (final p in postsList) {
+            if (p is! Map) continue;
+            final pid = p['postId']?.toString().trim();
+            if (pid != null && pid.isNotEmpty && p['isRead'] != true) {
               if (!targetPostIds.contains(pid)) {
                 targetPostIds.add(pid);
               }
             }
           }
-          if (targetPostIds.isEmpty && postsList.isNotEmpty && postsList[0]['postId'] != null) {
-            targetPostIds.add(postsList[0]['postId'].toString());
+          // All posts in this thread are already read on the server.
+          if (targetPostIds.isEmpty && postsList.isNotEmpty) {
+            final serverUnread = await getUnreadMessageCount();
+            await storage.DataCache.markMailIdReadInCache(trimmedId, serverUnreadCount: serverUnread);
+            await storage.DataCache.ensureMailIdsClaimed([trimmedId]);
+            return true;
           }
         }
+      }
 
-        if (targetPostIds.isNotEmpty) {
-          final processedUrl = Uri.parse("$baseUrl/api/Messages/$id/Posts/Processed");
-          final body = conv.jsonEncode({"postIds": targetPostIds});
-          await _APIRequest.postRequestWithRetry(processedUrl, body);
-          await getUnreadMessageCount();
+      if (targetPostIds.isNotEmpty) {
+        // Verified endpoint from Burp log (message-makeitread.txt): POST /api/Messages/{id}/Posts/Processed -> 204
+        final processedUrl = Uri.parse("$baseUrl/api/Messages/$trimmedId/Posts/Processed");
+        final body = conv.jsonEncode({"postIds": targetPostIds});
+        final response = await _APIRequest.postRequestRawWithRetry(processedUrl, body);
+        if (response.statusCode >= 200 && response.statusCode < 300) {
+          final serverUnread = await getUnreadMessageCount();
+          await storage.DataCache.markMailIdReadInCache(trimmedId, serverUnreadCount: serverUnread);
+          await storage.DataCache.ensureMailIdsClaimed([trimmedId]);
           return true;
         }
-      } catch (e) {
-        debug.log("Hiba az üzenet olvasottá tétele során: $e");
+        debug.log("setMailRead HTTP ${response.statusCode} for $trimmedId");
       }
+      return false;
+    } catch (e) {
+      debug.log("Hiba az üzenet olvasottá tétele során: $e");
+      return false;
+    } finally {
+      _markingReadInFlight.remove(trimmedId);
     }
-    return false;
   }
 
   static Future<void> bypassRequiredToReadMessages() async {
@@ -2673,11 +2973,12 @@ class MailRequest{
   }
 
   static Future<String> getMailContent(String messageId, String oldDetails) async {
+    final trimmedId = messageId.trim();
     if (storage.DataCache.getIsDemoAccount() ?? false) {
       return oldDetails;
     }
 
-    final cachedBody = storage.DataCache.getCachedMailBody(messageId);
+    final cachedBody = storage.DataCache.getCachedMailBody(trimmedId);
     if (!storage.DataCache.getHasNetwork()) {
       if (cachedBody != null && cachedBody.isNotEmpty) {
         return cachedBody;
@@ -2692,7 +2993,8 @@ class MailRequest{
       try {
         final token = await _APIRequest.getSafeAccessToken();
         String baseUrl = storage.DataCache.getInstituteUrl() ?? '';
-        final url = Uri.parse("$baseUrl/api/Messages/$messageId/Posts?messageId=$messageId");
+        // Verified endpoint from Burp log (message-makeitread.txt): GET /api/Messages/{messageId}/Posts
+        final url = Uri.parse("$baseUrl/api/Messages/$trimmedId/Posts");
 
         String responseRaw = await _APIRequest.getRequest(url, bearerToken: token);
 
@@ -2711,22 +3013,28 @@ class MailRequest{
         }
 
         if (decoded is Map &&
-            decoded['data'] != null &&
+            decoded['data'] is Map &&
             decoded['data']['posts'] is List &&
             (decoded['data']['posts'] as List).isNotEmpty) {
           final postsList = decoded['data']['posts'] as List<dynamic>;
 
-          // Collect all unread postIds in thread to mark read on server
+          // Collect all unread postIds in thread and acknowledge via verified setMailRead helper
           final unreadIds = <String>[];
           final formattedPosts = <String>[];
           for (var p in postsList) {
             if (p is! Map) continue;
-            final pid = p['postId']?.toString();
-            if (pid != null && p['isRead'] != true) {
+            final pid = p['postId']?.toString().trim();
+            if (pid != null && pid.isNotEmpty && p['isRead'] != true) {
               unreadIds.add(pid);
             }
             final rawHtml = (p['htmlText'] ?? p['text'] ?? p['body'] ?? p['content'] ?? '').toString();
-            final decodedText = _decodeHtmlBody(rawHtml);
+            String decodedText = _decodeHtmlBody(rawHtml);
+            if (decodedText.isEmpty) {
+              final plain = (p['plainTextPreview'] ?? '').toString().trim();
+              if (plain.isNotEmpty) {
+                decodedText = plain;
+              }
+            }
             if (decodedText.isNotEmpty) {
               if (postsList.length > 1) {
                 final author = (p['senderName'] ?? p['authorName'] ?? '').toString().trim();
@@ -2737,13 +3045,14 @@ class MailRequest{
             }
           }
           if (unreadIds.isNotEmpty) {
-            final processedUrl = Uri.parse("$baseUrl/api/Messages/$messageId/Posts/Processed");
-            final body = conv.jsonEncode({"postIds": unreadIds});
-            unawaited(_APIRequest.postRequestWithRetry(processedUrl, body));
+            unawaited(setMailRead(trimmedId, knownUnreadPostIds: unreadIds));
+          } else {
+            await storage.DataCache.markMailIdReadInCache(trimmedId);
+            await storage.DataCache.ensureMailIdsClaimed([trimmedId]);
           }
           final cleanText = formattedPosts.join('\n\n────────────────\n\n').trim();
           if (cleanText.isNotEmpty) {
-            await storage.DataCache.setCachedMailBody(messageId, cleanText);
+            await storage.DataCache.setCachedMailBody(trimmedId, cleanText);
             return cleanText;
           }
           return cachedBody ?? "Az üzenet tartalma üres vagy nem tölthető be.";
@@ -2784,15 +3093,38 @@ class MailRequest{
     String name;
     int grade = 0;
     int failState = 0;
-  
-  
-    Subject(this.completed, this.credit, this.name, this.id, this.grade, this.failState);
-  
+    String? subjectId;
+    String? termId;
+    String? subjectCode;
+    String? resultName;
+    String? statusText;
+    String? requirementType;
+    bool? hasPassed;
+
+    Subject(
+      this.completed,
+      this.credit,
+      this.name,
+      this.id,
+      this.grade,
+      this.failState, {
+      this.subjectId,
+      this.termId,
+      this.subjectCode,
+      this.resultName,
+      this.statusText,
+      this.requirementType,
+      this.hasPassed,
+    });
+
     @override
     String toString() {
-      return '$completed\n$credit\n$id\n$name\n$grade\n$failState';
+      return '$completed\n$credit\n$id\n$name\n$grade\n$failState'
+          '\n${subjectId ?? ''}\n${termId ?? ''}\n${subjectCode ?? ''}'
+          '\n${resultName ?? ''}\n${statusText ?? ''}\n${requirementType ?? ''}'
+          '\n${hasPassed == null ? '' : hasPassed.toString()}';
     }
-  
+
     Subject fillWithExisting(String existing){
       var data = existing.split('\n');
       if(data.length < 6){
@@ -2804,12 +3136,21 @@ class MailRequest{
         failState = 1;
         return this;
       }
-      completed = bool.parse(data[0]);
-      credit = int.parse(data[1]);
-      id = int.parse(data[2]);
+      completed = data[0].toLowerCase() == 'true';
+      credit = int.tryParse(data[1]) ?? 0;
+      id = int.tryParse(data[2]) ?? 0;
       name = data[3];
-      grade = int.parse(data[4]);
-      failState = int.parse(data[5]);
+      grade = int.tryParse(data[4]) ?? 0;
+      failState = int.tryParse(data[5]) ?? 0;
+      if (data.length >= 13) {
+        subjectId = data[6].isNotEmpty ? data[6] : null;
+        termId = data[7].isNotEmpty ? data[7] : null;
+        subjectCode = data[8].isNotEmpty ? data[8] : null;
+        resultName = data[9].isNotEmpty ? data[9] : null;
+        statusText = data[10].isNotEmpty ? data[10] : null;
+        requirementType = data[11].isNotEmpty ? data[11] : null;
+        hasPassed = data[12].isEmpty ? null : data[12].toLowerCase() == 'true';
+      }
       return this;
     }
   }
@@ -3117,8 +3458,8 @@ class CashinEntry{
       subject = data[0];
       detail = data[1];
       senderName = data[2];
-      sendDateMs = int.parse(data[3]);
-      isRead = bool.parse(data[4]);
+      sendDateMs = int.tryParse(data[3]) ?? 0;
+      isRead = data[4].toLowerCase() == 'true';
       ID = data[5];
       return this;
     }
@@ -6373,10 +6714,14 @@ class OfferedGradeItem {
   }
 
   bool get isRejected {
-    if (offeredGradeStatusEnum != null) {
-      return offeredGradeStatusEnum != 59001 && offeredGradeStatusEnum != 59002;
+    final statusLow = offeredGradeStatus.toLowerCase();
+    if (statusLow.contains('elutas') || statusLow.contains('reject')) {
+      return true;
     }
-    return offeredGradeStatus.toLowerCase().contains('elutas');
+    // NOTE: Only 59001 ("Megajánlott") and 59002 ("Megajánlott és elfogadott") are
+    // verified in Burp Suite captures (offeredgrades.txt, ujhallgato-all.txt).
+    // Do not assume arbitrary unknown status enums represent rejection.
+    return false;
   }
 
   OfferedGradeItem mergeDetails(Map<String, dynamic> details) {
@@ -6461,6 +6806,17 @@ class OfferedGradeItem {
 }
 
 class OfferedGradesRequest {
+  /// Verified Burp Suite contract (EXAM-SIGNUP/offeredgrades.txt & ujhallgato-all.txt):
+  /// - POST /api/OfferedGrades/AcceptOrRejectOfferedGrade
+  /// - Request (accept): {"accept": true, "indexLineEntryId": "<uuid>"}
+  /// - Response (200 OK): {"data": {..., "offeredGradeStatusEnum": 59002,
+  ///   "offeredGradeStatus": "Megajánlott és elfogadott", ...}, "notification": []}
+  ///
+  /// Refusal ("accept": false) was NOT captured during Burp Suite interception.
+  /// No separate refuseGrade/rejectGrade endpoint exists in any captured log or source.
+  /// Keep this flag false until a real refusal capture verifies the payload and response.
+  static const bool isRejectionContractVerified = false;
+
   static List<OfferedGradeItem> getCachedOfferedGrades() {
     final raw = storage.DataCache.getCachedOfferedGradesRaw();
     if (raw == null || raw.isEmpty) return [];
@@ -6529,11 +6885,15 @@ class OfferedGradesRequest {
       var items = paged.items.map((m) => OfferedGradeItem.fromJson(m)).toList();
 
       if (includeDetails && items.isNotEmpty) {
-        items = await Future.wait(items.map((item) async {
-          if (item.id.isEmpty) return item;
-          final details = await getOfferedGradeDetailsRaw(item.id);
-          return details != null ? item.mergeDetails(details) : item;
-        }));
+        items = await MarkbookRequest._mapWithConcurrency<OfferedGradeItem, OfferedGradeItem>(
+          items,
+          4,
+          (item) async {
+            if (item.id.isEmpty) return item;
+            final details = await getOfferedGradeDetailsRaw(item.id);
+            return details != null ? item.mergeDetails(details) : item;
+          },
+        );
       }
 
       await _saveCachedOfferedGrades(items);
@@ -6544,10 +6904,27 @@ class OfferedGradesRequest {
     }
   }
 
+  /// Verified grade acceptance operation (`POST /api/OfferedGrades/AcceptOrRejectOfferedGrade`
+  /// with `{"accept": true, "indexLineEntryId": indexLineEntryId}`).
+  static Future<({OfferedGradeItem? updated, String? errorMessage})> acceptOfferedGrade(
+    String indexLineEntryId,
+  ) {
+    return acceptOrRejectOfferedGrade(indexLineEntryId: indexLineEntryId, accept: true);
+  }
+
   static Future<({OfferedGradeItem? updated, String? errorMessage})> acceptOrRejectOfferedGrade({
     required String indexLineEntryId,
     required bool accept,
   }) async {
+    if (!accept && !isRejectionContractVerified) {
+      return (
+        updated: null,
+        errorMessage: 'A megajánlott jegy elutasításának API-szerződése még nincs ellenőrizve (Burp-log hiányzik).',
+      );
+    }
+    if (indexLineEntryId.trim().isEmpty) {
+      return (updated: null, errorMessage: 'Hiányzó jegy azonosító (indexLineEntryId).');
+    }
     if (!storage.DataCache.getIsModernApi() || !storage.DataCache.getHasNetwork()) {
       return (updated: null, errorMessage: 'Nincs hálózati kapcsolat.');
     }
@@ -6557,10 +6934,29 @@ class OfferedGradesRequest {
       final url = Uri.parse('$baseUrl${URLs.OFFERED_GRADE_ACTION_URL}');
       final body = conv.jsonEncode({
         'accept': accept,
-        'indexLineEntryId': indexLineEntryId,
+        'indexLineEntryId': indexLineEntryId.trim(),
       });
-      final responseRaw = await _APIRequest.postRequestWithRetry(url, body);
-      final decoded = conv.jsonDecode(responseRaw);
+      final response = await _APIRequest.postRequestRawWithRetry(url, body);
+      final rawBody = response.body.trim();
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        try {
+          final errJson = conv.jsonDecode(rawBody);
+          if (errJson is Map) {
+            final msg = errJson['ErrorMessage'] ?? errJson['message'] ?? errJson['title'];
+            if (msg != null && msg.toString().trim().isNotEmpty) {
+              return (updated: null, errorMessage: msg.toString().trim());
+            }
+          }
+        } catch (_) {}
+        return (updated: null, errorMessage: 'Szerverhiba (HTTP ${response.statusCode}).');
+      }
+
+      if (rawBody.isEmpty || rawBody.startsWith('<!DOCTYPE html') || rawBody.startsWith('<html')) {
+        return (updated: null, errorMessage: 'Érvénytelen szerverválasz a művelet során.');
+      }
+
+      final decoded = conv.jsonDecode(rawBody);
 
       if (decoded is Map) {
         if (decoded['ErrorMessage'] != null) {
@@ -6594,6 +6990,9 @@ class OfferedGradesRequest {
           }
           if (!replaced) nextList.insert(0, updated);
           await _saveCachedOfferedGrades(nextList);
+
+          // Invalidáljuk a leckekönyv cache-t, hogy az elfogadott jegy frissüljön a Tárgyak fülön is
+          await storage.DataCache.setHasCachedMarkbook(0);
 
           // Frissítsük a teendőszám cache-t ha volt benne SuggestedMark
           unawaited(TasksRequest.getTaskCounts());

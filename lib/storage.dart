@@ -1967,6 +1967,143 @@ class DataCache{
     );
   }
 
+  static const String _mutedMailIdsKey = 'NOTIF_MutedMailIds';
+
+  static Future<Set<String>> getMutedMailConversationIds() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    final list = prefs.getStringList(_mutedMailIdsKey) ?? const <String>[];
+    return list.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet();
+  }
+
+  static Future<bool> isMailConversationMuted(String messageId) async {
+    final trimmed = messageId.trim();
+    if (trimmed.isEmpty) return false;
+    final muted = await getMutedMailConversationIds();
+    return muted.contains(trimmed);
+  }
+
+  static Future<void> muteMailConversation(String messageId) async {
+    final trimmed = messageId.trim();
+    if (trimmed.isEmpty) return;
+    await _runSerializedNotifClaim(() async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final list = List<String>.from(prefs.getStringList(_mutedMailIdsKey) ?? const <String>[]);
+      if (!list.contains(trimmed)) {
+        list.add(trimmed);
+        final bounded = list.length > 500 ? list.sublist(list.length - 500) : list;
+        await prefs.setStringList(_mutedMailIdsKey, bounded);
+      }
+    });
+  }
+
+  static Future<void> unmuteMailConversation(String messageId) async {
+    final trimmed = messageId.trim();
+    if (trimmed.isEmpty) return;
+    await _runSerializedNotifClaim(() async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final list = List<String>.from(prefs.getStringList(_mutedMailIdsKey) ?? const <String>[]);
+      if (list.remove(trimmed)) {
+        await prefs.setStringList(_mutedMailIdsKey, list);
+      }
+    });
+  }
+
+  static Future<bool> toggleMailConversationMuted(String messageId) async {
+    final trimmed = messageId.trim();
+    if (trimmed.isEmpty) return false;
+    return _runSerializedNotifClaim(() async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final list = List<String>.from(prefs.getStringList(_mutedMailIdsKey) ?? const <String>[]);
+      final nowMuted = !list.contains(trimmed);
+      if (nowMuted) {
+        list.add(trimmed);
+      } else {
+        list.remove(trimmed);
+      }
+      final bounded = list.length > 500 ? list.sublist(list.length - 500) : list;
+      await prefs.setStringList(_mutedMailIdsKey, bounded);
+      return nowMuted;
+    });
+  }
+
+  /// Marks a single message ID as read inside the encrypted mails cache
+  /// and keeps CachedMailsUnread synchronized across restarts and isolates.
+  static Future<void> markMailIdReadInCache(String messageId, {int? serverUnreadCount}) async {
+    final trimmed = messageId.trim();
+    if (trimmed.isEmpty) return;
+    final raw = _instance._cachedMailsJson;
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final dec = conv.jsonDecode(raw);
+        if (dec is Map && dec['entries'] is List) {
+          final updatedEntries = <String>[];
+          int unreadCount = 0;
+          bool changed = false;
+          for (final item in (dec['entries'] as List)) {
+            if (item == null) continue;
+            final parts = item.toString().split('\u0000');
+            if (parts.length >= 6) {
+              final entryId = parts[5].trim();
+              final wasRead = parts[4].toLowerCase() == 'true';
+              if (entryId == trimmed && !wasRead) {
+                parts[4] = 'true';
+                changed = true;
+              }
+              if (parts[4].toLowerCase() != 'true') {
+                unreadCount++;
+              }
+              updatedEntries.add(parts.join('\u0000'));
+            } else {
+              updatedEntries.add(item.toString());
+            }
+          }
+          final effectiveUnread = serverUnreadCount ?? unreadCount;
+          if (changed || serverUnreadCount != null) {
+            await setCachedMailsRaw(conv.jsonEncode({
+              'unread': effectiveUnread,
+              'total': dec['total'] ?? updatedEntries.length,
+              'cacheTimeMs': dec['cacheTimeMs'] ?? DateTime.now().millisecondsSinceEpoch,
+              'entries': updatedEntries,
+            }));
+          }
+          await setUnreadMailCount(effectiveUnread);
+          return;
+        }
+      } catch (_) {}
+    }
+    if (serverUnreadCount != null) {
+      await setUnreadMailCount(serverUnreadCount);
+    }
+  }
+
+  /// Marks the specified message IDs (or all cached mails if null) as seen in
+  /// NOTIF_SentMailIds so acknowledged messages never re-notify.
+  static Future<void> ensureMailIdsClaimed(List<String> messageIds) async {
+    final valid = messageIds.map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+    if (valid.isEmpty) return;
+    await _runSerializedNotifClaim(() async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final list = List<String>.from(prefs.getStringList('NOTIF_SentMailIds') ?? const <String>[]);
+      final seen = list.toSet();
+      bool changed = false;
+      for (final id in valid) {
+        if (seen.add(id)) {
+          list.add(id);
+          changed = true;
+        }
+      }
+      if (changed) {
+        final bounded = list.length > 250 ? list.sublist(list.length - 250) : list;
+        await prefs.setStringList('NOTIF_SentMailIds', bounded);
+      }
+    });
+  }
+
   static String? getCachedPetitionCountsRaw() => _instance._cachedPetitionCountsRaw;
   static Future<void> setCachedPetitionCountsRaw(String? json) async {
     _instance._cachedPetitionCountsRaw = json;
