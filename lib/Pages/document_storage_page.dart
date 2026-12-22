@@ -116,7 +116,31 @@ class _DocumentStoragePageState extends State<DocumentStoragePage> with SingleTi
     }
   }
 
-  Future<void> _fetchFreshData() async {
+  Future<void> _fetchFreshData({bool isRefresh = false}) async {
+    if (isRefresh) {
+      AppHaptics.lightImpact();
+    }
+
+    await storage.DataCache.checkAndRefreshNetwork();
+    final hasNetwork = storage.DataCache.getHasNetwork();
+    final allowAuto = storage.DataCache.isAutoNetworkAllowed();
+
+    if (!hasNetwork || (!isRefresh && !allowAuto)) {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+        });
+      }
+      if (isRefresh && !hasNetwork) {
+        Fluttertoast.showToast(msg: 'Offline mód – mentett dokumentumok láthatók.');
+      }
+      return;
+    }
+
+    if (isRefresh && mounted) {
+      setState(() => _isLoading = true);
+    }
+
     try {
       final dashFuture = DocumentStorageRequest.getDashboardData();
       final forStudentFuture = DocumentStorageRequest.getDocumentsUploadedForStudent();
@@ -133,10 +157,18 @@ class _DocumentStoragePageState extends State<DocumentStoragePage> with SingleTi
       if (!mounted) return;
 
       setState(() {
-        _dashboard = results[0] as DocumentStorageDashboard?;
-        _forStudentDocs = (results[1] as List<StorageDocumentItem>?) ?? [];
-        _byStudentDocs = (results[2] as List<StorageDocumentItem>?) ?? [];
-        _trDocs = (results[3] as List<StorageDocumentItem>?) ?? [];
+        if (results[0] != null) {
+          _dashboard = results[0] as DocumentStorageDashboard?;
+        }
+        if (results[1] != null) {
+          _forStudentDocs = results[1] as List<StorageDocumentItem>;
+        }
+        if (results[2] != null) {
+          _byStudentDocs = results[2] as List<StorageDocumentItem>;
+        }
+        if (results[3] != null) {
+          _trDocs = results[3] as List<StorageDocumentItem>;
+        }
         _applyFilter();
         _isLoading = false;
       });
@@ -250,6 +282,10 @@ class _DocumentStoragePageState extends State<DocumentStoragePage> with SingleTi
                         ),
                       ],
                     ),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.refresh_rounded, color: AppColors.getTheme().primary),
+                    onPressed: () => _fetchFreshData(isRefresh: true),
                   ),
                 ],
               ),

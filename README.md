@@ -38,13 +38,14 @@ A Jupiterrel másodpercek alatt áttekintheted az órarendedet, megnézheted a j
 ## 🌟 Legfrissebb Stabil Verzió
 
 > [!TIP]
-> ### 🚀 Jupiter v2.3.1 — Biztonságos frissítési folyamat és Play Protect zöld út
-> - 🛡️ **Tiszta Play Protect ellenőrzés:** Az alkalmazást mostantól nem jelzi tévesen kártékonynak a Google Play Protect védelmi rendszere.
-> - 🌐 **Közvetlen böngészős frissítés:** A frissítés gomb mostantól közvetlenül a Jupiter hivatalos letöltési weboldalát nyitja meg a telefon alapértelmezett böngészőjében, így a legújabb verzió két kattintással, biztonságosan letölthető.
-> - 🔍 **Miért jelzett korábban a telefon?** A korábbi kiadásokban egy kényelmi belső frissítő a háttérben töltötte le az új telepítőt, amihez külön csomagtelepítési engedélyre volt szükség. A Google védelmi szűrője ezt az automatikus letöltési viselkedést elővigyázatosságból gyanúsnak látta. A v2.3.1-ben ezt az engedélyt és a belső telepítőt teljesen eltávolítottuk, így a rendszer többé nem riaszt.
-> - 📱 **Minden v2.3.0 funkció elérhető:** Natív kezdőképernyő widgetek, áttekinthető fix mester vezérlősáv, tantárgyi és tanári kérdőívek kitöltése, valamint több mint harminc új hangulati és évszakos téma.
+> ### 🚀 Jupiter v2.4.0 — Saját Órarend, Tárgyfelvétel Tervező v2, Offline-First & Natív Élő Widgetek
+> - 📅 **Saját Órarend Események:** Adj hozzá helyi különórákat, konzultációkat, edzéseket vagy egyéb eseményeket egyszeri, heti, páros/páratlan heti vagy kétheti ismétlődéssel, natív óraválasztóval és saját ikonnal — online, offline és ICS módban is!
+> - 🔮 **Tárgyfelvétel Tervező v2 (`Terv A / B` + Automata Generáló):** Korlátok nélküli teljes Neptun tantárgy-, elmaradás- és kurzusszinkron (csak megnyitásra/kattintásra tölt be), aktív félévi eredmények és státuszok áttekintése/szimulálása, több titkosított tervverzió, közös ütközésvizsgálat a saját óráiddal és automata ütközésmentes órarend-generáló!
+> - 📱 **Duolingo-stílusú Natív Kezdőképernyő Widget Motor:** Másodpercre pontos élő natív `<Chronometer>` visszaszámláló, azonnali frissítés feloldáskor (`USER_PRESENT` / `SCREEN_ON`) és órahatár-átmenetekkor (`AlarmManager`), valamint teljes háttérszinkron!
+> - 🔐 **Teljes Offline-First & Hardveres Biztonság:** Minden fő és másodlagos fül (kérdőívek, kérvények, dokumentumtár, üzenetek törzsei, időszakok, jegyek) hardveresen titkosított tárban (`EncryptedSharedPreferences`) marad meg újraindítás és hálózati hiba után is.
+> - 📶 **Wi-Fi-tudatos Adatforgalom-kímélő Mód & ICS Belépés:** Mobilneten csak a helyi gyorsítótárból tölt (Wi-Fi-n automatikusan frissül), plusz közvetlen `.ics` fájl/link importálása már a bejelentkezési képernyőről.
 > 
-> 👉 **[Kattints ide a legfrissebb v2.3.1 letöltéséhez a hivatalos oldalon!](https://zoligamer.github.io/Jupiter/)**
+> 👉 **[Kattints ide a legfrissebb v2.4.0 letöltéséhez a hivatalos oldalon!](https://zoligamer.github.io/Jupiter/)**
 
 ---
 
@@ -98,6 +99,14 @@ Egyetlen perc alatt elküldheted nekünk az észrevételedet:
 <details open>
 <summary><b>✨ v2.x Kiadások (Legfrissebb változatok)</b></summary>
 <br/>
+
+### 🪐 v2.4.0 — Saját Órarend, Tárgyfelvétel Tervező v2, Offline-First & Natív Élő Widgetek
+* 📅 **Saját Órarend Események:** Személyes órák, konzultációk és szabadidős események felvétele az órarendbe (egyszeri, minden héten, páros/páratlan heteken, kéthetente), natív dial óraválasztóval és naptárral, egyéni ikonokkal. Teljesen beépül az online, offline és ICS naptárakba és a widgetekbe.
+* 🔮 **Tárgyfelvétel Tervező v2:** Korlátok nélküli teljes Neptun tantárgy-, elmaradás- és kurzusszinkron (kizárólag a modul megnyitásakor/kérésre tölt be), aktív félév eredményeinek és státuszainak felülvizsgálata és szerkesztése, többszörös titkosított órarend-tervek (`Terv A / B`), a saját órákkal való ütközésvizsgálat és **Automata Órarend-Generáló**, valamint előnézeti export a fő órarendbe.
+* ⏱️ **Duolingo-stílusú Natív Android Widget Motor:** Valós idejű natív `<Chronometer>` visszaszámláló, azonnali frissítés telefon-feloldáskor (`USER_PRESENT` / `SCREEN_ON`) és pontos `AlarmManager` órahatár-átmenetek a Flutter motor indítása nélkül, valamint teljes körű háttérszinkron.
+* 🔐 **Titkosított Offline-First Tárolás:** Kijavítva az időszakok és tantárgyak eltűnése újraindítás után; az összes füladat (levelek törzse, kérdőívek, kérvények, dokumentumtár, saját órák, tervező) `EncryptedSharedPreferences`-be költözött.
+* 📶 **Adatforgalom-kímélő Mód (Wi-Fi bypass):** Mobilneten leállítja az automata letöltéseket a helyi cache javára, míg Wi-Fi-n automatikusan frissül. Beépített akkumulátor-kímélő állapotjelző a Beállításokban.
+* 📂 **ICS Naptár a Bejelentkezési Képernyőn:** `.ics` fájl vagy naptár URL link importálása közvetlenül a belépő képernyő aljáról, perzisztens helyi tárolással.
 
 ### 🪐 v2.3.1 — Biztonságos frissítési folyamat & Play Protect zöld út
 * 🛡️ **Play Protect riasztás megszüntetése:** A Google Play Protect mostantól nem blokkolja az alkalmazást és nem minősíti kártékonynak.

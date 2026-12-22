@@ -15,26 +15,42 @@ class NextClassWidgetProvider : HomeWidgetProvider() {
         appWidgetIds: IntArray,
         widgetData: SharedPreferences
     ) {
-        appWidgetIds.forEach { widgetId ->
-            val views = RemoteViews(context.packageName, R.layout.widget_next_class).apply {
-                val title = widgetData.getString("class_title", "Nincs több órád mára! 🎉")
-                val room = widgetData.getString("class_room", "")
-                val time = widgetData.getString("class_time", "--:-- - --:--")
-                val countdown = widgetData.getString("class_countdown", "Órarend")
+        updateWidgets(context, appWidgetManager, appWidgetIds, widgetData)
+        WidgetRefreshScheduler.scheduleNextTransitions(context, widgetData)
+    }
 
-                setTextViewText(R.id.widget_class_title, title)
-                setTextViewText(R.id.widget_class_room, if (!room.isNullOrEmpty()) room else "Terem")
-                setTextViewText(R.id.widget_class_time, time)
-                setTextViewText(R.id.widget_class_countdown, countdown)
+    companion object {
+        fun updateWidgets(
+            context: Context,
+            appWidgetManager: AppWidgetManager,
+            appWidgetIds: IntArray,
+            widgetData: SharedPreferences
+        ) {
+            val evaluated = WidgetLocalEvaluator.evaluate(context, widgetData)
+            appWidgetIds.forEach { widgetId ->
+                val views = RemoteViews(context.packageName, R.layout.widget_next_class).apply {
+                    setTextViewText(R.id.widget_class_title, evaluated.classTitle)
+                    setTextViewText(
+                        R.id.widget_class_room,
+                        if (evaluated.classRoom.isNotEmpty()) evaluated.classRoom else "Szabad"
+                    )
+                    setTextViewText(R.id.widget_class_time, evaluated.classTime)
+                    WidgetLocalEvaluator.applyCountdownView(
+                        this,
+                        R.id.widget_class_countdown,
+                        R.id.widget_class_chronometer,
+                        evaluated
+                    )
 
-                val pendingIntent = HomeWidgetLaunchIntent.getActivity(
-                    context,
-                    MainActivity::class.java,
-                    Uri.parse("jupiter://open?tab=timetable")
-                )
-                setOnClickPendingIntent(R.id.widget_root, pendingIntent)
+                    val pendingIntent = HomeWidgetLaunchIntent.getActivity(
+                        context,
+                        MainActivity::class.java,
+                        Uri.parse("jupiter://open?tab=timetable")
+                    )
+                    setOnClickPendingIntent(R.id.widget_root, pendingIntent)
+                }
+                appWidgetManager.updateAppWidget(widgetId, views)
             }
-            appWidgetManager.updateAppWidget(widgetId, views)
         }
     }
 }

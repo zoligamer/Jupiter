@@ -175,6 +175,33 @@ class AppStrings{
       documents_TabOfficial: 'Hivatalos',
       documents_TabSubmitted: 'Benyújtott',
       documents_TabTr: 'TR iratok',
+      topmenu_OfferedGradesTitle: 'Megajánlott jegyek',
+      offeredGrades_Title: 'Megajánlott jegyek',
+      offeredGrades_Subtitle: 'Beérkező megajánlott jegyek elfogadása vagy elutasítása',
+      offeredGrades_Empty: 'Nincs megajánlott jegyed',
+      offeredGrades_PendingSection: 'Döntésre vár (%0)',
+      offeredGrades_ProcessedSection: 'Elbírált (%0)',
+      offeredGrades_StatusOffered: 'Megajánlott',
+      offeredGrades_StatusAccepted: 'Elfogadva',
+      offeredGrades_StatusRejected: 'Elutasítva',
+      offeredGrades_Accept: 'Elfogadás',
+      offeredGrades_Reject: 'Elutasítás',
+      offeredGrades_AcceptConfirmTitle: 'Megajánlott jegy elfogadása',
+      offeredGrades_AcceptConfirmDesc: 'Biztosan elfogadod a(z) "%0" (%1) megajánlott jegyet? Elfogadás után nincs lehetőség a változtatásra!',
+      offeredGrades_RejectConfirmTitle: 'Megajánlott jegy elutasítása',
+      offeredGrades_RejectConfirmDesc: 'Biztosan elutasítod a(z) "%0" (%1) megajánlott jegyet? Elutasítás után nincs lehetőség a változtatásra!',
+      offeredGrades_ExamWarning: 'Érvényes vizsgajelentkezés miatt a megajánlott jegy nem fogadható el, amíg le nem adod a vizsgát.',
+      offeredGrades_TutorLabel: 'Oktató',
+      offeredGrades_DateLabel: 'Dátum',
+      offeredGrades_TypeLabel: 'Típus',
+      offeredGrades_TermLabel: 'Félév',
+      offeredGrades_ActionSuccessAccepted: 'Megajánlott jegy elfogadva!',
+      offeredGrades_ActionSuccessRejected: 'Megajánlott jegy elutasítva!',
+      offeredGrades_ActionFailed: 'Művelet sikertelen',
+      offeredGrades_OfflineNotice: 'Offline gyorsítótár — húzd le a frissítéshez',
+      offeredGrades_DecisionWarning: 'Figyelem: az elfogadás vagy elutasítás végleges, utólag nem módosítható.',
+      offeredGrades_NotifSettingTitle: 'Megajánlott jegy értesítések',
+      offeredGrades_NotifSettingDesc: 'Azonnali jelzés új elfogadható vagy elutasítható megajánlott jegy érkezésekor',
       calendarPage_FreeDay: '🥳Szabadnap!🥳',
       calendarPage_weekNav_ClassesThisWeekFull: 'Óráid ezen a héten: %0 %1. - %2 %3.',
       calendarPage_weekNav_ClassesThisWeekOneDay: 'Órád ezen a héten: %0 %1. (%2)',
@@ -426,6 +453,33 @@ class AppStrings{
       documents_TabOfficial: 'Official',
       documents_TabSubmitted: 'Submitted',
       documents_TabTr: 'TR Records',
+      topmenu_OfferedGradesTitle: 'Offered grades',
+      offeredGrades_Title: 'Offered grades',
+      offeredGrades_Subtitle: 'Accept or decline incoming offered grades',
+      offeredGrades_Empty: 'No offered grades right now',
+      offeredGrades_PendingSection: 'Pending decision (%0)',
+      offeredGrades_ProcessedSection: 'Processed (%0)',
+      offeredGrades_StatusOffered: 'Offered',
+      offeredGrades_StatusAccepted: 'Accepted',
+      offeredGrades_StatusRejected: 'Declined',
+      offeredGrades_Accept: 'Accept',
+      offeredGrades_Reject: 'Decline',
+      offeredGrades_AcceptConfirmTitle: 'Accept offered grade',
+      offeredGrades_AcceptConfirmDesc: 'Are you sure you want to accept the offered grade "%0" (%1)? Once decided, it cannot be changed!',
+      offeredGrades_RejectConfirmTitle: 'Decline offered grade',
+      offeredGrades_RejectConfirmDesc: 'Are you sure you want to decline the offered grade "%0" (%1)? Once decided, it cannot be changed!',
+      offeredGrades_ExamWarning: 'Cannot accept while you have an active exam registration.',
+      offeredGrades_TutorLabel: 'Instructor',
+      offeredGrades_DateLabel: 'Date',
+      offeredGrades_TypeLabel: 'Type',
+      offeredGrades_TermLabel: 'Semester',
+      offeredGrades_ActionSuccessAccepted: 'Offered grade accepted!',
+      offeredGrades_ActionSuccessRejected: 'Offered grade declined!',
+      offeredGrades_ActionFailed: 'Action failed',
+      offeredGrades_OfflineNotice: 'Offline cache — pull down to refresh',
+      offeredGrades_DecisionWarning: 'Note: accepting or declining is final and cannot be changed later.',
+      offeredGrades_NotifSettingTitle: 'Offered grade notifications',
+      offeredGrades_NotifSettingDesc: 'Alerts when a new offered grade arrives for decision',
       calendarPage_FreeDay: '🥳Free Day!🥳',
       calendarPage_weekNav_ClassesThisWeekFull: 'Classes this week: %0 %1. - %2 %3.',
       calendarPage_weekNav_ClassesThisWeekOneDay: 'Class this week: %0 %1. (%2)',
@@ -947,6 +1001,33 @@ class LanguagePack{
   final String documents_TabOfficial;
   final String documents_TabSubmitted;
   final String documents_TabTr;
+  final String topmenu_OfferedGradesTitle;
+  final String offeredGrades_Title;
+  final String offeredGrades_Subtitle;
+  final String offeredGrades_Empty;
+  final String offeredGrades_PendingSection;
+  final String offeredGrades_ProcessedSection;
+  final String offeredGrades_StatusOffered;
+  final String offeredGrades_StatusAccepted;
+  final String offeredGrades_StatusRejected;
+  final String offeredGrades_Accept;
+  final String offeredGrades_Reject;
+  final String offeredGrades_AcceptConfirmTitle;
+  final String offeredGrades_AcceptConfirmDesc;
+  final String offeredGrades_RejectConfirmTitle;
+  final String offeredGrades_RejectConfirmDesc;
+  final String offeredGrades_ExamWarning;
+  final String offeredGrades_TutorLabel;
+  final String offeredGrades_DateLabel;
+  final String offeredGrades_TypeLabel;
+  final String offeredGrades_TermLabel;
+  final String offeredGrades_ActionSuccessAccepted;
+  final String offeredGrades_ActionSuccessRejected;
+  final String offeredGrades_ActionFailed;
+  final String offeredGrades_OfflineNotice;
+  final String offeredGrades_DecisionWarning;
+  final String offeredGrades_NotifSettingTitle;
+  final String offeredGrades_NotifSettingDesc;
 
   const LanguagePack({
     required this.language_flag,
@@ -1197,7 +1278,34 @@ class LanguagePack{
     this.documents_Subheader = 'Hivatalos határozatok, igazolások és iratok',
     this.documents_TabOfficial = 'Hivatalos',
     this.documents_TabSubmitted = 'Benyújtott',
-    this.documents_TabTr = 'TR iratok'
+    this.documents_TabTr = 'TR iratok',
+    this.topmenu_OfferedGradesTitle = 'Megajánlott jegyek',
+    this.offeredGrades_Title = 'Megajánlott jegyek',
+    this.offeredGrades_Subtitle = 'Beérkező megajánlott jegyek elfogadása vagy elutasítása',
+    this.offeredGrades_Empty = 'Nincs megajánlott jegyed',
+    this.offeredGrades_PendingSection = 'Döntésre vár (%0)',
+    this.offeredGrades_ProcessedSection = 'Elbírált (%0)',
+    this.offeredGrades_StatusOffered = 'Megajánlott',
+    this.offeredGrades_StatusAccepted = 'Elfogadva',
+    this.offeredGrades_StatusRejected = 'Elutasítva',
+    this.offeredGrades_Accept = 'Elfogadás',
+    this.offeredGrades_Reject = 'Elutasítás',
+    this.offeredGrades_AcceptConfirmTitle = 'Megajánlott jegy elfogadása',
+    this.offeredGrades_AcceptConfirmDesc = 'Biztosan elfogadod a(z) "%0" (%1) megajánlott jegyet? Elfogadás után nincs lehetőség a változtatásra!',
+    this.offeredGrades_RejectConfirmTitle = 'Megajánlott jegy elutasítása',
+    this.offeredGrades_RejectConfirmDesc = 'Biztosan elutasítod a(z) "%0" (%1) megajánlott jegyet? Elutasítás után nincs lehetőség a változtatásra!',
+    this.offeredGrades_ExamWarning = 'Érvényes vizsgajelentkezés miatt a megajánlott jegy nem fogadható el, amíg le nem adod a vizsgát.',
+    this.offeredGrades_TutorLabel = 'Oktató',
+    this.offeredGrades_DateLabel = 'Dátum',
+    this.offeredGrades_TypeLabel = 'Típus',
+    this.offeredGrades_TermLabel = 'Félév',
+    this.offeredGrades_ActionSuccessAccepted = 'Megajánlott jegy elfogadva!',
+    this.offeredGrades_ActionSuccessRejected = 'Megajánlott jegy elutasítva!',
+    this.offeredGrades_ActionFailed = 'Művelet sikertelen',
+    this.offeredGrades_OfflineNotice = 'Offline gyorsítótár — húzd le a frissítéshez',
+    this.offeredGrades_DecisionWarning = 'Figyelem: az elfogadás vagy elutasítás végleges, utólag nem módosítható.',
+    this.offeredGrades_NotifSettingTitle = 'Megajánlott jegy értesítések',
+    this.offeredGrades_NotifSettingDesc = 'Azonnali jelzés új elfogadható vagy elutasítható megajánlott jegy érkezésekor'
   });
 
   static LanguagePack fromJson(String countryId, String json, VoidCallback onLanguageOutdated){
@@ -1471,6 +1579,33 @@ class LanguagePack{
         documents_TabOfficial: getStr('documents_TabOfficial', en.documents_TabOfficial),
         documents_TabSubmitted: getStr('documents_TabSubmitted', en.documents_TabSubmitted),
         documents_TabTr: getStr('documents_TabTr', en.documents_TabTr),
+        topmenu_OfferedGradesTitle: getStr('topmenu_OfferedGradesTitle', en.topmenu_OfferedGradesTitle),
+        offeredGrades_Title: getStr('offeredGrades_Title', en.offeredGrades_Title),
+        offeredGrades_Subtitle: getStr('offeredGrades_Subtitle', en.offeredGrades_Subtitle),
+        offeredGrades_Empty: getStr('offeredGrades_Empty', en.offeredGrades_Empty),
+        offeredGrades_PendingSection: getStr('offeredGrades_PendingSection', en.offeredGrades_PendingSection),
+        offeredGrades_ProcessedSection: getStr('offeredGrades_ProcessedSection', en.offeredGrades_ProcessedSection),
+        offeredGrades_StatusOffered: getStr('offeredGrades_StatusOffered', en.offeredGrades_StatusOffered),
+        offeredGrades_StatusAccepted: getStr('offeredGrades_StatusAccepted', en.offeredGrades_StatusAccepted),
+        offeredGrades_StatusRejected: getStr('offeredGrades_StatusRejected', en.offeredGrades_StatusRejected),
+        offeredGrades_Accept: getStr('offeredGrades_Accept', en.offeredGrades_Accept),
+        offeredGrades_Reject: getStr('offeredGrades_Reject', en.offeredGrades_Reject),
+        offeredGrades_AcceptConfirmTitle: getStr('offeredGrades_AcceptConfirmTitle', en.offeredGrades_AcceptConfirmTitle),
+        offeredGrades_AcceptConfirmDesc: getStr('offeredGrades_AcceptConfirmDesc', en.offeredGrades_AcceptConfirmDesc),
+        offeredGrades_RejectConfirmTitle: getStr('offeredGrades_RejectConfirmTitle', en.offeredGrades_RejectConfirmTitle),
+        offeredGrades_RejectConfirmDesc: getStr('offeredGrades_RejectConfirmDesc', en.offeredGrades_RejectConfirmDesc),
+        offeredGrades_ExamWarning: getStr('offeredGrades_ExamWarning', en.offeredGrades_ExamWarning),
+        offeredGrades_TutorLabel: getStr('offeredGrades_TutorLabel', en.offeredGrades_TutorLabel),
+        offeredGrades_DateLabel: getStr('offeredGrades_DateLabel', en.offeredGrades_DateLabel),
+        offeredGrades_TypeLabel: getStr('offeredGrades_TypeLabel', en.offeredGrades_TypeLabel),
+        offeredGrades_TermLabel: getStr('offeredGrades_TermLabel', en.offeredGrades_TermLabel),
+        offeredGrades_ActionSuccessAccepted: getStr('offeredGrades_ActionSuccessAccepted', en.offeredGrades_ActionSuccessAccepted),
+        offeredGrades_ActionSuccessRejected: getStr('offeredGrades_ActionSuccessRejected', en.offeredGrades_ActionSuccessRejected),
+        offeredGrades_ActionFailed: getStr('offeredGrades_ActionFailed', en.offeredGrades_ActionFailed),
+        offeredGrades_OfflineNotice: getStr('offeredGrades_OfflineNotice', en.offeredGrades_OfflineNotice),
+        offeredGrades_DecisionWarning: getStr('offeredGrades_DecisionWarning', en.offeredGrades_DecisionWarning),
+        offeredGrades_NotifSettingTitle: getStr('offeredGrades_NotifSettingTitle', en.offeredGrades_NotifSettingTitle),
+        offeredGrades_NotifSettingDesc: getStr('offeredGrades_NotifSettingDesc', en.offeredGrades_NotifSettingDesc),
       );
     }
     catch(error){
@@ -1737,7 +1872,34 @@ class LanguagePack{
       'documents_Subheader':lang.documents_Subheader,
       'documents_TabOfficial':lang.documents_TabOfficial,
       'documents_TabSubmitted':lang.documents_TabSubmitted,
-      'documents_TabTr':lang.documents_TabTr
+      'documents_TabTr':lang.documents_TabTr,
+      'topmenu_OfferedGradesTitle':lang.topmenu_OfferedGradesTitle,
+      'offeredGrades_Title':lang.offeredGrades_Title,
+      'offeredGrades_Subtitle':lang.offeredGrades_Subtitle,
+      'offeredGrades_Empty':lang.offeredGrades_Empty,
+      'offeredGrades_PendingSection':lang.offeredGrades_PendingSection,
+      'offeredGrades_ProcessedSection':lang.offeredGrades_ProcessedSection,
+      'offeredGrades_StatusOffered':lang.offeredGrades_StatusOffered,
+      'offeredGrades_StatusAccepted':lang.offeredGrades_StatusAccepted,
+      'offeredGrades_StatusRejected':lang.offeredGrades_StatusRejected,
+      'offeredGrades_Accept':lang.offeredGrades_Accept,
+      'offeredGrades_Reject':lang.offeredGrades_Reject,
+      'offeredGrades_AcceptConfirmTitle':lang.offeredGrades_AcceptConfirmTitle,
+      'offeredGrades_AcceptConfirmDesc':lang.offeredGrades_AcceptConfirmDesc,
+      'offeredGrades_RejectConfirmTitle':lang.offeredGrades_RejectConfirmTitle,
+      'offeredGrades_RejectConfirmDesc':lang.offeredGrades_RejectConfirmDesc,
+      'offeredGrades_ExamWarning':lang.offeredGrades_ExamWarning,
+      'offeredGrades_TutorLabel':lang.offeredGrades_TutorLabel,
+      'offeredGrades_DateLabel':lang.offeredGrades_DateLabel,
+      'offeredGrades_TypeLabel':lang.offeredGrades_TypeLabel,
+      'offeredGrades_TermLabel':lang.offeredGrades_TermLabel,
+      'offeredGrades_ActionSuccessAccepted':lang.offeredGrades_ActionSuccessAccepted,
+      'offeredGrades_ActionSuccessRejected':lang.offeredGrades_ActionSuccessRejected,
+      'offeredGrades_ActionFailed':lang.offeredGrades_ActionFailed,
+      'offeredGrades_OfflineNotice':lang.offeredGrades_OfflineNotice,
+      'offeredGrades_DecisionWarning':lang.offeredGrades_DecisionWarning,
+      'offeredGrades_NotifSettingTitle':lang.offeredGrades_NotifSettingTitle,
+      'offeredGrades_NotifSettingDesc':lang.offeredGrades_NotifSettingDesc
     });
     return json;
   }

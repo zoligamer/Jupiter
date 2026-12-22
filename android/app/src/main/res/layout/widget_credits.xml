@@ -45,21 +45,39 @@
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- Fő tartalom: Hatalmas kredit kiírás -->
-    <TextView
-        android:id="@+id/widget_credits_main"
+    <!-- Fő tartalom: Összesített elért / max kredit + aktív félév -->
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
-        android:ellipsize="end"
         android:gravity="center_vertical"
-        android:maxLines="1"
-        android:paddingTop="4dp"
-        android:paddingBottom="4dp"
-        android:text="-- / -- kredit"
-        android:textColor="#FFFFFF"
-        android:textSize="22sp"
-        android:textStyle="bold" />
+        android:orientation="vertical"
+        android:paddingTop="2dp"
+        android:paddingBottom="4dp">
+
+        <TextView
+            android:id="@+id/widget_credits_main"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="-- / -- kredit"
+            android:textColor="#FFFFFF"
+            android:textSize="20sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/widget_credits_semester"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="Aktív félév: -- / -- kr"
+            android:textColor="#94A3B8"
+            android:textSize="11.5sp"
+            android:textStyle="bold" />
+    </LinearLayout>
 
     <!-- Alsó gombszerű sáv: Átlag és Ösztöndíj dual-pill formátumban -->
     <LinearLayout

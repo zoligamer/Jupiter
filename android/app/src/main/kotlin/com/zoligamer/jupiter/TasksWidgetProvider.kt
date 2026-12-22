@@ -15,25 +15,33 @@ class TasksWidgetProvider : HomeWidgetProvider() {
         appWidgetIds: IntArray,
         widgetData: SharedPreferences
     ) {
-        appWidgetIds.forEach { widgetId ->
-            val views = RemoteViews(context.packageName, R.layout.widget_tasks).apply {
-                val count = widgetData.getInt("tasks_count", 0)
-                val countBadge = widgetData.getString("tasks_count_badge", if (count > 0) "$count teendő" else "0 teendő")
-                val title = widgetData.getString("tasks_title", "Minden teendő elvégezve! ✅")
-                val deadline = widgetData.getString("tasks_deadline", "Kérdőívek és feladatok")
+        updateWidgets(context, appWidgetManager, appWidgetIds, widgetData)
+        WidgetRefreshScheduler.scheduleNextTransitions(context, widgetData)
+    }
 
-                setTextViewText(R.id.widget_tasks_count_badge, countBadge)
-                setTextViewText(R.id.widget_tasks_title, title)
-                setTextViewText(R.id.widget_tasks_deadline, deadline)
+    companion object {
+        fun updateWidgets(
+            context: Context,
+            appWidgetManager: AppWidgetManager,
+            appWidgetIds: IntArray,
+            widgetData: SharedPreferences
+        ) {
+            val evaluated = WidgetLocalEvaluator.evaluate(context, widgetData)
+            appWidgetIds.forEach { widgetId ->
+                val views = RemoteViews(context.packageName, R.layout.widget_tasks).apply {
+                    setTextViewText(R.id.widget_tasks_count_badge, evaluated.tasksCountBadge)
+                    setTextViewText(R.id.widget_tasks_title, evaluated.tasksTitle)
+                    setTextViewText(R.id.widget_tasks_deadline, evaluated.tasksDeadline)
 
-                val pendingIntent = HomeWidgetLaunchIntent.getActivity(
-                    context,
-                    MainActivity::class.java,
-                    Uri.parse("jupiter://open?tab=tasks")
-                )
-                setOnClickPendingIntent(R.id.widget_root, pendingIntent)
+                    val pendingIntent = HomeWidgetLaunchIntent.getActivity(
+                        context,
+                        MainActivity::class.java,
+                        Uri.parse("jupiter://open?tab=tasks")
+                    )
+                    setOnClickPendingIntent(R.id.widget_root, pendingIntent)
+                }
+                appWidgetManager.updateAppWidget(widgetId, views)
             }
-            appWidgetManager.updateAppWidget(widgetId, views)
         }
     }
 }

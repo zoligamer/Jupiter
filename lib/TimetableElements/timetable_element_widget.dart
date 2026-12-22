@@ -4,7 +4,9 @@ import 'package:jupiter/language.dart';
 import '../API/api_coms.dart' as api;
 import '../Misc/emojirich_text.dart';
 import '../Misc/popup.dart';
+import '../Models/custom_calendar_event.dart';
 import '../Pages/main_page.dart';
+import '../Widgets/custom_event_sheet.dart';
 import '../colors.dart';
 import '../haptics.dart';
 import '../Misc/to_office_service.dart';
@@ -751,6 +753,22 @@ class TimetableElementWidget extends StatelessWidget {
 
   void _handleEntryTap(BuildContext context, api.CalendarEntry target) {
     AppHaptics.lightImpact();
+    if (CustomScheduleService.isCustomCalendarEntry(target)) {
+      final evId = CustomScheduleService.extractCustomEventId(target);
+      if (evId != null) {
+        final existing = CustomScheduleService.findById(evId);
+        showCustomEventEditorSheet(
+          context,
+          existingEvent: existing,
+          currentWeekOffset: HomePageState.currentWeekOffsetGlobal,
+        ).then((changed) {
+          if (changed == true) {
+            HomePageState.reloadCustomSchedule();
+          }
+        });
+      }
+      return;
+    }
     if (target.isExam) {
       TimetableCurrentlySelected.entry = target;
       PopupWidgetHandler(mode: 5, callback: (_) {});
@@ -764,28 +782,37 @@ class TimetableElementWidget extends StatelessWidget {
             return AlertDialog(
               backgroundColor: AppColors.getTheme().rootBackground,
               title: Text(target.title, style: TextStyle(color: AppColors.getTheme().textColor, fontWeight: FontWeight.bold)),
-              content: FutureBuilder<String?>(
-                future: storage.getString('task_type_${target.taskId}'),
-                builder: (context, snapshot) {
-                  if (snapshot.connectionState == ConnectionState.waiting) {
+              content: FutureBuilder<Map<String, String>?>(
+                future: storage.DataCache.getCachedCourseDetails('task_${target.taskId}'),
+                builder: (context, cachedSnap) {
+                  if (cachedSnap.connectionState == ConnectionState.waiting) {
                     return const SizedBox(height: 100, child: Center(child: CircularProgressIndicator()));
                   }
-
+                  final cached = cachedSnap.data;
                   return FutureBuilder<String?>(
-                      future: storage.getString('task_res_${target.taskId}'),
-                      builder: (context, resSnapshot) {
-                        return Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text("📚 Tárgy: ${target.location}", style: TextStyle(color: AppColors.getTheme().textColor, fontSize: 16)),
-                            const SizedBox(height: 10),
-                            Text("📝 Típus: ${snapshot.data ?? 'Ismeretlen'}", style: TextStyle(color: AppColors.getTheme().textColor, fontSize: 16)),
-                            const SizedBox(height: 10),
-                            Text("🎯 Eredmény: ${resSnapshot.data ?? 'Nincs még kiírva'}", style: TextStyle(color: AppColors.getTheme().currentClassGreen, fontSize: 16, fontWeight: FontWeight.bold)),
-                          ],
-                        );
-                      }
+                    future: cached != null
+                        ? Future.value(cached['type'])
+                        : storage.getString('task_type_${target.taskId}'),
+                    builder: (context, snapshot) {
+                      return FutureBuilder<String?>(
+                        future: cached != null
+                            ? Future.value(cached['code'])
+                            : storage.getString('task_res_${target.taskId}'),
+                        builder: (context, resSnapshot) {
+                          return Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text("📚 Tárgy: ${target.location}", style: TextStyle(color: AppColors.getTheme().textColor, fontSize: 16)),
+                              const SizedBox(height: 10),
+                              Text("📝 Típus: ${(snapshot.data?.isNotEmpty == true) ? snapshot.data : 'Ismeretlen'}", style: TextStyle(color: AppColors.getTheme().textColor, fontSize: 16)),
+                              const SizedBox(height: 10),
+                              Text("🎯 Eredmény: ${(resSnapshot.data?.isNotEmpty == true) ? resSnapshot.data : 'Nincs még kiírva'}", style: TextStyle(color: AppColors.getTheme().currentClassGreen, fontSize: 16, fontWeight: FontWeight.bold)),
+                            ],
+                          );
+                        },
+                      );
+                    },
                   );
                 },
               ),

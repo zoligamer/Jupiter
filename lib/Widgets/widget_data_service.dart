@@ -1,7 +1,11 @@
 import 'dart:async';
+import 'dart:convert' as conv;
 import 'package:flutter/foundation.dart';
 import 'package:home_widget/home_widget.dart';
 import '../API/api_coms.dart' as api;
+import '../API/ics_calendar.dart';
+import '../Misc/native_system_bridge.dart';
+import '../Models/custom_calendar_event.dart';
 import '../storage.dart' as storage;
 
 class WidgetDataService {
@@ -12,7 +16,6 @@ class WidgetDataService {
     if (_hasInitDeepLink) return;
     _hasInitDeepLink = true;
 
-    // Ha a widget indította az appot háttérből/leállított állapotból
     HomeWidget.initiallyLaunchedFromHomeWidget().then((uri) {
       if (uri != null) {
         _handleUri(uri, onNavigate);
@@ -21,7 +24,6 @@ class WidgetDataService {
       debugPrint("Widget initiallyLaunched hiba: $e");
     });
 
-    // Ha az app már fut a háttérben és a widgetre kattintanak
     HomeWidget.widgetClicked.listen((uri) {
       if (uri != null) {
         _handleUri(uri, onNavigate);
@@ -38,7 +40,22 @@ class WidgetDataService {
     }
   }
 
-  /// Frissíti az összes kezdőképernyő widget adatait a helyi cache-ből
+  static List<api.CalendarEntry> _loadWeekEntriesFromEncryptedCache(int weekOffset, String termId) {
+    final weekMap = storage.DataCache.getWeekCalendarCache(weekOffset, termId: termId);
+    final list = <api.CalendarEntry>[];
+    if (weekMap != null && weekMap['entries'] is List) {
+      for (final raw in (weekMap['entries'] as List)) {
+        if (raw != null && raw.toString().isNotEmpty) {
+          try {
+            list.add(api.CalendarEntry('0', '0', 'NULL', 'NULL', false).fillWithExisting(raw.toString()));
+          } catch (_) {}
+        }
+      }
+    }
+    return list;
+  }
+
+  /// Frissíti az összes kezdőképernyő widget adatait a titkosított helyi cache-ből + natív JSON motorhoz
   static Future<void> updateAllWidgets({
     List<api.CalendarEntry>? calendarEntries,
     List<api.PeriodEntry>? periods,
@@ -47,109 +64,165 @@ class WidgetDataService {
     try {
       final now = DateTime.now();
       final nowMs = now.millisecondsSinceEpoch;
+      final activeTerm = storage.DataCache.getSelectedTermId() ?? '';
 
-      // Ha nincs megadva naptár, próbáljuk betölteni a helyi tárolóból
-      if (calendarEntries == null || calendarEntries.isEmpty) {
-        final len = await storage.getInt('PermanentCalendar_w1_len') ??
-            await storage.getInt('CachedCalendarLength');
-        if (len != null && len > 0) {
-          final list = <api.CalendarEntry>[];
-          for (int i = 0; i < len; i++) {
-            final raw = await storage.getString('PermanentCalendar_w1_$i') ??
-                await storage.getString('CachedCalendar_$i');
-            if (raw != null) {
-              list.add(api.CalendarEntry('0', '0', 'NULL', 'NULL', false).fillWithExisting(raw));
-            }
-          }
-          if (list.isNotEmpty) {
-            calendarEntries = list;
+      // 1. Naptár betöltése (aktuális + következő hét + saját/ICS órák)
+      List<api.CalendarEntry> week1Base;
+      if (storage.DataCache.getHasICSFile() ?? false) {
+        await ICSCalendar.initialize();
+        final mon1 = CustomScheduleService.getMondayForWeekOffset(1);
+        final end1 = mon1.add(const Duration(days: 6, hours: 23, minutes: 59, seconds: 59));
+        week1Base = ICSCalendar.getCalendarInterval(mon1.millisecondsSinceEpoch, end1.millisecondsSinceEpoch);
+      } else if (calendarEntries != null && calendarEntries.isNotEmpty) {
+        week1Base = calendarEntries.where((e) => !CustomScheduleService.isCustomCalendarEntry(e)).toList();
+      } else {
+        week1Base = _loadWeekEntriesFromEncryptedCache(1, activeTerm);
+      }
+
+      List<api.CalendarEntry> week2Base;
+      if (storage.DataCache.getHasICSFile() ?? false) {
+        final mon2 = CustomScheduleService.getMondayForWeekOffset(2);
+        final end2 = mon2.add(const Duration(days: 6, hours: 23, minutes: 59, seconds: 59));
+        week2Base = ICSCalendar.getCalendarInterval(mon2.millisecondsSinceEpoch, end2.millisecondsSinceEpoch);
+      } else {
+        week2Base = _loadWeekEntriesFromEncryptedCache(2, activeTerm);
+      }
+
+      final week1Merged = CustomScheduleService.mergeWithTimetable(week1Base, 1);
+      final week2Merged = CustomScheduleService.mergeWithTimetable(week2Base, 2);
+
+      final combinedEntries = <api.CalendarEntry>[...week1Merged, ...week2Merged];
+      final seenKeys = <String>{};
+      final uniqueUpcoming = <api.CalendarEntry>[];
+      final horizonStart = nowMs - const Duration(hours: 6).inMilliseconds;
+      final horizonEnd = nowMs + const Duration(days: 10).inMilliseconds;
+
+      for (final e in combinedEntries) {
+        if (e.endEpoch >= horizonStart && e.startEpoch <= horizonEnd) {
+          final key = '${e.startEpoch}_${e.endEpoch}_${e.title}';
+          if (seenKeys.add(key)) {
+            uniqueUpcoming.add(e);
           }
         }
       }
+      uniqueUpcoming.sort((a, b) => a.startEpoch.compareTo(b.startEpoch));
 
-      // Ha nincs megadva időszak, próbáljuk betölteni a helyi tárolóból
+      // Időszakok betöltése titkosított cache-ből, ha nem adtuk meg
       if (periods == null || periods.isEmpty) {
-        final len = await storage.getInt('CachedPeriodsLength');
-        if (len != null && len > 0) {
-          final list = <api.PeriodEntry>[];
-          for (int i = 0; i < len; i++) {
-            final raw = await storage.getString('CachedPeriods_$i');
-            if (raw != null) {
-              list.add(api.PeriodEntry('NULL', 0, 0, 0).fillWithExisting(raw));
+        final rawPeriods = storage.DataCache.getCachedPeriodsRaw();
+        if (rawPeriods != null && rawPeriods.isNotEmpty) {
+          try {
+            final dec = conv.jsonDecode(rawPeriods);
+            if (dec is Map && dec['entries'] is List) {
+              periods = (dec['entries'] as List)
+                  .where((e) => e != null)
+                  .map((e) => api.PeriodEntry('NULL', 0, 0, 0).fillWithExisting(e.toString()))
+                  .toList();
             }
-          }
-          if (list.isNotEmpty) {
-            periods = list;
-          }
+          } catch (_) {}
         }
       }
 
-      // Ha nincs megadva leckekönyv, próbáljuk betölteni a helyi tárolóból
+      // Leckekönyv betöltése titkosított cache-ből, ha nem adtuk meg
       if (markbook == null || markbook.isEmpty) {
-        final len = await storage.getInt('CachedMarkbookLength');
-        if (len != null && len > 0) {
-          final list = <api.Subject>[];
-          for (int i = 0; i < len; i++) {
-            final raw = await storage.getString('CachedMarkbook_$i');
-            if (raw != null) {
-              list.add(api.Subject(false, 0, 'NULL', 0, 0, 0).fillWithExisting(raw));
+        final rawMarkbook = storage.DataCache.getCachedMarkbookRaw();
+        if (rawMarkbook != null && rawMarkbook.isNotEmpty) {
+          try {
+            final dec = conv.jsonDecode(rawMarkbook);
+            if (dec is Map && dec['entries'] is List) {
+              markbook = (dec['entries'] as List)
+                  .where((e) => e != null)
+                  .map((e) => api.Subject(false, 0, 'NULL', 0, 0, 0).fillWithExisting(e.toString()))
+                  .toList();
             }
-          }
-          if (list.isNotEmpty) {
-            markbook = list;
-          }
+          } catch (_) {}
         }
       }
 
-      // 1. KÖVETKEZŐ ÓRA SZÁMÍTÁSA
+      // 2. NATÍV JSON BLOBOK (Duolingo-stílusú helyi, villámgyors Android kiértékelőhöz)
+      final calJsonList = uniqueUpcoming.take(60).map((e) => {
+            'title': e.title,
+            'room': e.location.isNotEmpty ? e.location : 'Nincs terem',
+            'startEpoch': e.startEpoch,
+            'endEpoch': e.endEpoch,
+            'isExam': e.isExam,
+            'isCustom': CustomScheduleService.isCustomCalendarEntry(e),
+          }).toList();
+      await HomeWidget.saveWidgetData<String>('widget_calendar_json', conv.jsonEncode(calJsonList));
+
+      final periodsList = (periods ?? [])
+          .where((p) => p.endEpoch > nowMs - const Duration(days: 1).inMilliseconds)
+          .toList()
+        ..sort((a, b) => a.startEpoch.compareTo(b.startEpoch));
+      final periodsJsonList = periodsList.take(25).map((p) => {
+            'name': p.name,
+            'startEpoch': p.startEpoch,
+            'endEpoch': p.endEpoch,
+          }).toList();
+      await HomeWidget.saveWidgetData<String>('widget_periods_json', conv.jsonEncode(periodsJsonList));
+
+      // Teendők / Kérdőívek JSON
+      final cachedTasks = api.TasksRequest.getCachedTasks();
+      final cachedTaskCounts = api.TasksRequest.getCachedTaskCounts();
+      final legacyTaskCount = await storage.getInt('CachedTasksCount') ?? 0;
+      final effectiveTasksCount = cachedTasks.isNotEmpty
+          ? cachedTasks.length
+          : (cachedTaskCounts?.totalTasks ?? legacyTaskCount);
+
+      final tasksPayload = {
+        'count': effectiveTasksCount,
+        'items': cachedTasks.take(10).map((t) => {
+              'name': t.name,
+              'deadlineEpoch': t.deadlineDate?.millisecondsSinceEpoch ?? 0,
+            }).toList(),
+      };
+      await HomeWidget.saveWidgetData<String>('widget_tasks_json', conv.jsonEncode(tasksPayload));
+
+      // 3. KÖVETKEZŐ ÓRA ALAPÉRTELMEZETT SZÁMÍTÁSA
       String classTitle = "Nincs több órád mára! 🎉";
       String classRoom = "";
       String classTime = "--:-- - --:--";
       String classCountdown = "Órarend";
 
-      if (calendarEntries != null && calendarEntries.isNotEmpty) {
-        // Keressük meg a mai nap óráit
-        final todayEntries = calendarEntries.where((e) {
-          final start = DateTime.fromMillisecondsSinceEpoch(e.startEpoch);
-          return start.year == now.year && start.month == now.month && start.day == now.day;
-        }).toList();
+      final todayEntries = uniqueUpcoming.where((e) {
+        final start = DateTime.fromMillisecondsSinceEpoch(e.startEpoch);
+        return start.year == now.year && start.month == now.month && start.day == now.day;
+      }).toList()
+        ..sort((a, b) => a.startEpoch.compareTo(b.startEpoch));
 
-        todayEntries.sort((a, b) => a.startEpoch.compareTo(b.startEpoch));
-
-        api.CalendarEntry? activeClass;
-        api.CalendarEntry? nextClass;
-
-        for (var e in todayEntries) {
-          if (nowMs >= e.startEpoch && nowMs < e.endEpoch) {
-            activeClass = e;
-            break;
-          } else if (e.startEpoch > nowMs) {
-            nextClass = e;
-            break;
-          }
+      api.CalendarEntry? activeClass;
+      api.CalendarEntry? nextClass;
+      for (final e in todayEntries) {
+        if (nowMs >= e.startEpoch && nowMs < e.endEpoch) {
+          activeClass = e;
+          break;
+        } else if (e.startEpoch > nowMs) {
+          nextClass = e;
+          break;
         }
+      }
 
-        final target = activeClass ?? nextClass;
-        if (target != null) {
-          classTitle = target.title;
-          final rawRoom = target.location.isNotEmpty ? target.location : "Nincs terem";
-          classRoom = rawRoom.startsWith("📍") ? rawRoom : "📍 $rawRoom";
-          final sTime = DateTime.fromMillisecondsSinceEpoch(target.startEpoch);
-          final eTime = DateTime.fromMillisecondsSinceEpoch(target.endEpoch);
-          classTime = "${sTime.hour.toString().padLeft(2, '0')}:${sTime.minute.toString().padLeft(2, '0')} - ${eTime.hour.toString().padLeft(2, '0')}:${eTime.minute.toString().padLeft(2, '0')}";
+      final target = activeClass ?? nextClass;
+      if (target != null) {
+        classTitle = target.title;
+        final rawRoom = target.location.isNotEmpty ? target.location : "Nincs terem";
+        classRoom = rawRoom.startsWith("📍") ? rawRoom : "📍 $rawRoom";
+        final sTime = DateTime.fromMillisecondsSinceEpoch(target.startEpoch);
+        final eTime = DateTime.fromMillisecondsSinceEpoch(target.endEpoch);
+        classTime =
+            "${sTime.hour.toString().padLeft(2, '0')}:${sTime.minute.toString().padLeft(2, '0')} - ${eTime.hour.toString().padLeft(2, '0')}:${eTime.minute.toString().padLeft(2, '0')}";
 
-          if (activeClass != null) {
-            final leftMin = ((activeClass.endEpoch - nowMs) / 60000).ceil();
-            classCountdown = "Most zajlik ($leftMin p)";
+        if (activeClass != null) {
+          final leftMin = ((activeClass.endEpoch - nowMs) / 60000).ceil();
+          classCountdown = "Most zajlik ($leftMin p)";
+        } else {
+          final untilMin = ((target.startEpoch - nowMs) / 60000).ceil();
+          if (untilMin < 60) {
+            classCountdown = "$untilMin p múlva";
           } else {
-            final untilMin = ((target.startEpoch - nowMs) / 60000).ceil();
-            if (untilMin < 60) {
-              classCountdown = "$untilMin p múlva";
-            } else {
-              final hours = untilMin ~/ 60;
-              final mins = untilMin % 60;
-              classCountdown = "$hours óra $mins p";
-            }
+            final hours = untilMin ~/ 60;
+            final mins = untilMin % 60;
+            classCountdown = "$hours óra $mins p";
           }
         }
       }
@@ -158,8 +231,9 @@ class WidgetDataService {
       await HomeWidget.saveWidgetData<String>('class_room', classRoom);
       await HomeWidget.saveWidgetData<String>('class_time', classTime);
       await HomeWidget.saveWidgetData<String>('class_countdown', classCountdown);
+      await HomeWidget.saveWidgetData<String>('class_time_remaining', classCountdown);
 
-      // 2. PÉNZÜGYEK & GYŰJTŐSZÁMLA
+      // 4. PÉNZÜGYEK & GYŰJTŐSZÁMLA
       final balance = storage.DataCache.getAccountBalance();
       final currency = storage.DataCache.getAccountBalanceCurrency();
       final rawAccount = storage.DataCache.getAccountCollectiveBankAccount();
@@ -183,7 +257,7 @@ class WidgetDataService {
       await HomeWidget.saveWidgetData<String>('finances_balance', formattedBalance);
       await HomeWidget.saveWidgetData<String>('finances_account', formattedAccount);
 
-      // 3. ÜZENETEK
+      // 5. ÜZENETEK
       final unreadCount = storage.DataCache.getUnreadMailCount();
       final previewText = unreadCount > 0
           ? "$unreadCount új olvasatlan Neptun üzenet"
@@ -196,44 +270,91 @@ class WidgetDataService {
       await HomeWidget.saveWidgetData<String>('messages_preview', previewText);
       await HomeWidget.saveWidgetData<String>('messages_sender', senderText);
 
-      // 4. KREDITEK & TANULMÁNYOK
-      int earnedCredits = 0;
-      int completedSubjects = 0;
-      double creditWeightedGradeSum = 0;
-
-      if (markbook != null && markbook.isNotEmpty) {
-        for (var s in markbook) {
-          final credit = s.credit;
-          final grade = s.grade;
-          if (grade >= 2) {
-            earnedCredits += credit;
-            creditWeightedGradeSum += (grade * credit);
-            completedSubjects++;
-          }
+      // 6. KREDITEK & TANULMÁNYOK (Összesített mintatanterv + Aktív félév)
+      List<api.Subject> effectiveMarkbook = markbook ?? <api.Subject>[];
+      if (effectiveMarkbook.isEmpty) {
+        final rawMarkbook = storage.DataCache.getCachedMarkbookRaw();
+        if (rawMarkbook != null && rawMarkbook.isNotEmpty) {
+          try {
+            final dec = conv.jsonDecode(rawMarkbook);
+            if (dec is Map && dec['entries'] is List) {
+              effectiveMarkbook = (dec['entries'] as List)
+                  .where((e) => e != null)
+                  .map((e) => api.Subject(false, 0, 'NULL', 0, 0, 0).fillWithExisting(e.toString()))
+                  .toList();
+            }
+          } catch (_) {}
         }
       }
 
-      final avg = completedSubjects > 0 && earnedCredits > 0
-          ? (creditWeightedGradeSum / earnedCredits).toStringAsFixed(2)
+      int semesterRegisteredCredits = 0;
+      int semesterEarnedCredits = 0;
+      int completedSubjects = 0;
+      double creditWeightedGradeSum = 0;
+
+      for (var s in effectiveMarkbook) {
+        final credit = s.credit;
+        final grade = s.grade;
+        semesterRegisteredCredits += credit;
+        if (grade >= 2) {
+          semesterEarnedCredits += credit;
+          creditWeightedGradeSum += (grade * credit);
+          completedSubjects++;
+        }
+      }
+
+      final avgStr = completedSubjects > 0 && semesterEarnedCredits > 0
+          ? (creditWeightedGradeSum / semesterEarnedCredits).toStringAsFixed(2)
+          : "--";
+      final scholarshipStr = completedSubjects > 0 && creditWeightedGradeSum > 0
+          ? (creditWeightedGradeSum / 30.0).toStringAsFixed(2)
           : "--";
 
-      await HomeWidget.saveWidgetData<int>('credits_earned', earnedCredits);
-      await HomeWidget.saveWidgetData<int>('credits_total', 0);
-      await HomeWidget.saveWidgetData<String>('credits_main', "$earnedCredits kredit");
-      await HomeWidget.saveWidgetData<String>('credits_percent', "$earnedCredits felvéve");
-      await HomeWidget.saveWidgetData<String>('credits_average', avg != "--" ? "Átlag: $avg" : "Átlag: --");
-      await HomeWidget.saveWidgetData<String>('credits_scholarship', avg != "--" ? "Ösztöndíj: $avg" : "Ösztöndíj: --");
+      final creditProgress = api.MarkbookRequest.parseCreditProgressRaw(
+        storage.DataCache.getCachedCreditProgressJson(),
+      );
+      final int overallCompleted = creditProgress?.completedCredit ?? 0;
+      final int overallRequired = creditProgress?.requiredCredit ?? 0;
+      final String overallPercent = (creditProgress != null && overallRequired > 0)
+          ? "${creditProgress.percentage.toStringAsFixed(1)}%"
+          : (semesterRegisteredCredits > 0 ? "$semesterEarnedCredits / $semesterRegisteredCredits kr" : "--%");
 
-      // 5. IDŐSZAKOK (Csak aktív és jövőbeli időszakok, lezártak elrejtve)
+      final String creditsMainText = overallRequired > 0
+          ? "$overallCompleted / $overallRequired kredit"
+          : (overallCompleted > 0
+              ? "$overallCompleted kredit"
+              : "$semesterEarnedCredits / $semesterRegisteredCredits kr");
+      final String creditsSemesterLine = semesterRegisteredCredits > 0
+          ? "Aktív félév: $semesterEarnedCredits / $semesterRegisteredCredits kr"
+          : "Aktív félév: $semesterEarnedCredits kr";
+
+      final creditsPayload = {
+        'overallCompleted': overallCompleted,
+        'overallRequired': overallRequired,
+        'overallPercent': overallPercent,
+        'semesterEarned': semesterEarnedCredits,
+        'semesterRegistered': semesterRegisteredCredits,
+        'avg': avgStr,
+        'scholarship': scholarshipStr,
+      };
+      await HomeWidget.saveWidgetData<String>('widget_credits_json', conv.jsonEncode(creditsPayload));
+      await HomeWidget.saveWidgetData<int>('credits_earned', overallCompleted > 0 ? overallCompleted : semesterEarnedCredits);
+      await HomeWidget.saveWidgetData<int>('credits_total', overallRequired);
+      await HomeWidget.saveWidgetData<int>('credits_semester_earned', semesterEarnedCredits);
+      await HomeWidget.saveWidgetData<int>('credits_semester_registered', semesterRegisteredCredits);
+      await HomeWidget.saveWidgetData<String>('credits_main', creditsMainText);
+      await HomeWidget.saveWidgetData<String>('credits_percent', overallPercent);
+      await HomeWidget.saveWidgetData<String>('credits_semester', creditsSemesterLine);
+      await HomeWidget.saveWidgetData<String>('credits_average', "Átlag: $avgStr");
+      await HomeWidget.saveWidgetData<String>('credits_scholarship', "Ösztöndíj: $scholarshipStr");
+
+      // 7. IDŐSZAKOK
       String periodTitle = "Nincs aktív időszak";
       String periodRemaining = "Időszakok megtekintése";
       String periodBadge = "Infó";
 
-      if (periods != null && periods.isNotEmpty) {
-        // Kiszűrjük a múltbeli lezárt időszakokat
-        final relevantPeriods = periods.where((p) => p.endEpoch > nowMs).toList();
-        relevantPeriods.sort((a, b) => a.startEpoch.compareTo(b.startEpoch));
-
+      if (periodsList.isNotEmpty) {
+        final relevantPeriods = periodsList.where((p) => p.endEpoch > nowMs).toList();
         api.PeriodEntry? activePeriod;
         api.PeriodEntry? upcomingPeriod;
 
@@ -264,20 +385,25 @@ class WidgetDataService {
       await HomeWidget.saveWidgetData<String>('period_remaining', periodRemaining);
       await HomeWidget.saveWidgetData<String>('period_badge', periodBadge);
 
-      // 6. TEENDŐK & KÉRDŐÍVEK
-      final cachedTaskCount = await storage.getInt('CachedTasksCount') ?? 0;
-      final cachedTaskTitle = await storage.getString('CachedTasksTopTitle') ??
-          (cachedTaskCount > 0 ? "$cachedTaskCount kitöltendő kérdőív" : "Minden teendő elvégezve! ✅");
-      final cachedTaskDeadline = await storage.getString('CachedTasksTopDeadline') ?? "Kérdőívek és feladatok";
-      final cachedTaskBadge = cachedTaskCount > 0 ? "$cachedTaskCount teendő" : "0 teendő";
+      // 8. TEENDŐK & KÉRDŐÍVEK
+      final fallbackTaskTitle = cachedTasks.isNotEmpty
+          ? cachedTasks.first.name
+          : (effectiveTasksCount > 0 ? "$effectiveTasksCount kitöltendő kérdőív" : "Minden teendő elvégezve! ✅");
+      String fallbackTaskDeadline = "Kérdőívek és feladatok";
+      if (cachedTasks.isNotEmpty) {
+        final d = cachedTasks.first.remainingDays;
+        fallbackTaskDeadline = d > 0 ? "Határidő: még $d nap" : "Hamarosan lejár!";
+      }
+      final cachedTaskBadge = effectiveTasksCount > 0 ? "$effectiveTasksCount teendő" : "0 teendő";
 
-      await HomeWidget.saveWidgetData<int>('tasks_count', cachedTaskCount);
+      await HomeWidget.saveWidgetData<int>('tasks_count', effectiveTasksCount);
       await HomeWidget.saveWidgetData<String>('tasks_count_badge', cachedTaskBadge);
-      await HomeWidget.saveWidgetData<String>('tasks_title', cachedTaskTitle);
-      await HomeWidget.saveWidgetData<String>('tasks_deadline', cachedTaskDeadline);
+      await HomeWidget.saveWidgetData<String>('tasks_title', fallbackTaskTitle);
+      await HomeWidget.saveWidgetData<String>('tasks_deadline', fallbackTaskDeadline);
+      await HomeWidget.saveWidgetData<int>('widget_data_updated_at', nowMs);
 
-      // 7. WIDGETEK FRISSÍTÉSÉNEK KIKÜLDÉSE AZ ANDROID RENDSZERNEK
-      final providers = [
+      // 9. WIDGETEK FRISSÍTÉSÉNEK KIKÜLDÉSE + NATÍV ALARM ÚJRAÜTEMEZÉS
+      const providers = [
         'NextClassWidgetProvider',
         'FinancesWidgetProvider',
         'MessagesWidgetProvider',
@@ -287,24 +413,31 @@ class WidgetDataService {
         'MasterHubWidgetProvider',
       ];
 
-      for (var provider in providers) {
+      for (final provider in providers) {
         await HomeWidget.updateWidget(
           name: provider,
           androidName: provider,
         );
       }
+      await NativeSystemBridge.forceRefreshNativeWidgets();
     } catch (e) {
       debugPrint("WidgetDataService frissítési hiba: $e");
     }
   }
 
-  /// Kijelentkezéskor törli az összes kezdőképernyő widget adatot és frissíti őket üres állapotra
+  /// Kijelentkezéskor törli az összes kezdőképernyő widget adatot és leállítja az alarmokat
   static Future<void> clearAllWidgets() async {
     try {
+      await HomeWidget.saveWidgetData<String>('widget_calendar_json', '[]');
+      await HomeWidget.saveWidgetData<String>('widget_periods_json', '[]');
+      await HomeWidget.saveWidgetData<String>('widget_tasks_json', '{}');
+      await HomeWidget.saveWidgetData<String>('widget_credits_json', '{}');
+
       await HomeWidget.saveWidgetData<String>('class_title', 'Jelentkezz be!');
       await HomeWidget.saveWidgetData<String>('class_room', '');
       await HomeWidget.saveWidgetData<String>('class_time', '--:-- - --:--');
       await HomeWidget.saveWidgetData<String>('class_countdown', 'Órarend');
+      await HomeWidget.saveWidgetData<String>('class_time_remaining', 'Órarend');
 
       await HomeWidget.saveWidgetData<String>('finances_balance', '-- Ft');
       await HomeWidget.saveWidgetData<String>('finances_account', 'Nincs fiók');
@@ -316,8 +449,11 @@ class WidgetDataService {
 
       await HomeWidget.saveWidgetData<int>('credits_earned', 0);
       await HomeWidget.saveWidgetData<int>('credits_total', 0);
-      await HomeWidget.saveWidgetData<String>('credits_main', '0 kredit');
-      await HomeWidget.saveWidgetData<String>('credits_percent', '0 felvéve');
+      await HomeWidget.saveWidgetData<int>('credits_semester_earned', 0);
+      await HomeWidget.saveWidgetData<int>('credits_semester_registered', 0);
+      await HomeWidget.saveWidgetData<String>('credits_main', '-- / -- kredit');
+      await HomeWidget.saveWidgetData<String>('credits_percent', '--%');
+      await HomeWidget.saveWidgetData<String>('credits_semester', 'Aktív félév: 0 kr');
       await HomeWidget.saveWidgetData<String>('credits_average', 'Átlag: --');
       await HomeWidget.saveWidgetData<String>('credits_scholarship', 'Ösztöndíj: --');
 
@@ -329,8 +465,9 @@ class WidgetDataService {
       await HomeWidget.saveWidgetData<String>('tasks_count_badge', '0 teendő');
       await HomeWidget.saveWidgetData<String>('tasks_title', 'Nincs aktív feladat');
       await HomeWidget.saveWidgetData<String>('tasks_deadline', 'Teendők');
+      await HomeWidget.saveWidgetData<int>('widget_data_updated_at', 0);
 
-      final providers = [
+      const providers = [
         'NextClassWidgetProvider',
         'FinancesWidgetProvider',
         'MessagesWidgetProvider',
@@ -340,12 +477,13 @@ class WidgetDataService {
         'MasterHubWidgetProvider',
       ];
 
-      for (var provider in providers) {
+      for (final provider in providers) {
         await HomeWidget.updateWidget(
           name: provider,
           androidName: provider,
         );
       }
+      await NativeSystemBridge.forceRefreshNativeWidgets();
     } catch (e) {
       debugPrint("WidgetDataService ürítési hiba: $e");
     }

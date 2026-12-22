@@ -15,24 +15,33 @@ class PeriodsWidgetProvider : HomeWidgetProvider() {
         appWidgetIds: IntArray,
         widgetData: SharedPreferences
     ) {
-        appWidgetIds.forEach { widgetId ->
-            val views = RemoteViews(context.packageName, R.layout.widget_periods).apply {
-                val title = widgetData.getString("period_title", "Nincs aktív időszak")
-                val remaining = widgetData.getString("period_remaining", "Időszakok megtekintése")
-                val badge = widgetData.getString("period_badge", "Infó")
+        updateWidgets(context, appWidgetManager, appWidgetIds, widgetData)
+        WidgetRefreshScheduler.scheduleNextTransitions(context, widgetData)
+    }
 
-                setTextViewText(R.id.widget_period_title, title)
-                setTextViewText(R.id.widget_period_remaining, remaining)
-                setTextViewText(R.id.widget_period_badge, badge)
+    companion object {
+        fun updateWidgets(
+            context: Context,
+            appWidgetManager: AppWidgetManager,
+            appWidgetIds: IntArray,
+            widgetData: SharedPreferences
+        ) {
+            val evaluated = WidgetLocalEvaluator.evaluate(context, widgetData)
+            appWidgetIds.forEach { widgetId ->
+                val views = RemoteViews(context.packageName, R.layout.widget_periods).apply {
+                    setTextViewText(R.id.widget_period_title, evaluated.periodTitle)
+                    setTextViewText(R.id.widget_period_remaining, evaluated.periodRemaining)
+                    setTextViewText(R.id.widget_period_badge, evaluated.periodBadge)
 
-                val pendingIntent = HomeWidgetLaunchIntent.getActivity(
-                    context,
-                    MainActivity::class.java,
-                    Uri.parse("jupiter://open?tab=periods")
-                )
-                setOnClickPendingIntent(R.id.widget_root, pendingIntent)
+                    val pendingIntent = HomeWidgetLaunchIntent.getActivity(
+                        context,
+                        MainActivity::class.java,
+                        Uri.parse("jupiter://open?tab=periods")
+                    )
+                    setOnClickPendingIntent(R.id.widget_root, pendingIntent)
+                }
+                appWidgetManager.updateAppWidget(widgetId, views)
             }
-            appWidgetManager.updateAppWidget(widgetId, views)
         }
     }
 }

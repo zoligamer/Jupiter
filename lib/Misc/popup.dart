@@ -158,6 +158,30 @@ class PopupWidget extends State<PopupWidgetState> with TickerProviderStateMixin{
   }
 
   int selectionValue = -1;
+  Future<String>? _mailContentFuture;
+  String? _loadedMailFutureId;
+
+  Future<String> _getOrStartMailContentFuture() {
+    final mailId = MailPopupDisplayTexts.mailID;
+    if (_mailContentFuture == null || _loadedMailFutureId != mailId) {
+      _loadedMailFutureId = mailId;
+      _mailContentFuture = api.MailRequest.getMailContent(
+        mailId,
+        MailPopupDisplayTexts.description.map((e) => e.toPlainText()).join(),
+      );
+    }
+    return _mailContentFuture!;
+  }
+
+  void _retryMailContentFuture() {
+    setState(() {
+      _loadedMailFutureId = MailPopupDisplayTexts.mailID;
+      _mailContentFuture = api.MailRequest.getMailContent(
+        MailPopupDisplayTexts.mailID,
+        MailPopupDisplayTexts.description.map((e) => e.toPlainText()).join(),
+      );
+    });
+  }
 
   
   Widget _buildActionButton({
@@ -413,10 +437,7 @@ class PopupWidget extends State<PopupWidgetState> with TickerProviderStateMixin{
         ));
         list.add(const SizedBox(height: 20));
         list.add(FutureBuilder<String>(
-          future: api.MailRequest.getMailContent(
-              MailPopupDisplayTexts.mailID,
-              MailPopupDisplayTexts.description.map((e) => e.toPlainText()).join()
-          ),
+          future: _getOrStartMailContentFuture(),
           builder: (context, snapshot) {
             if (snapshot.connectionState == ConnectionState.waiting) {
               return const SizedBox(
@@ -425,7 +446,36 @@ class PopupWidget extends State<PopupWidgetState> with TickerProviderStateMixin{
               );
             }
             if (snapshot.hasError) {
-              return Text("Hiba: ${snapshot.error}", style: TextStyle(color: AppColors.getTheme().errorRed));
+              return Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: AppColors.getTheme().errorRed.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppColors.getTheme().errorRed.withValues(alpha: 0.3)),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      "Az üzenet szövege jelenleg nem tölthető be.\n(${snapshot.error})",
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: AppColors.getTheme().errorRed, fontSize: 13),
+                    ),
+                    const SizedBox(height: 10),
+                    ElevatedButton.icon(
+                      onPressed: _retryMailContentFuture,
+                      icon: const Icon(Icons.refresh_rounded, size: 18),
+                      label: const Text("Újrapróbálás"),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppColors.getTheme().primary,
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                    ),
+                  ],
+                ),
+              );
             }
 
             return SelectableText.rich(

@@ -17,6 +17,7 @@ import '../Pages/profile_hub_page.dart';
 import '../Pages/document_storage_page.dart';
 import '../Pages/subject_registration_page.dart';
 import '../Pages/questionnaires_page.dart';
+import '../Pages/offered_grades_page.dart';
 import '../Misc/auto_updater.dart';
 import 'to_office_service.dart';
 import 'background_service.dart';
@@ -41,6 +42,7 @@ class _AppDrawerState extends State<AppDrawer> {
   String _accountCurrency = 'HUF';
   bool _isLoadingBalance = true;
   int _unreadCount = 0;
+  int _pendingOfferedGradesCount = 0;
   ImageProvider? _cachedAvatarImageProvider;
   String? _fallbackColorHex;
 
@@ -51,6 +53,11 @@ class _AppDrawerState extends State<AppDrawer> {
     _accountBalance = storage.DataCache.getAccountBalance();
     _accountCurrency = storage.DataCache.getAccountBalanceCurrency();
     _unreadCount = storage.DataCache.getUnreadMailCount();
+    final cachedOffered = OfferedGradesRequest.getCachedOfferedGrades();
+    final cachedCounts = TasksRequest.getCachedTaskCounts();
+    _pendingOfferedGradesCount = cachedOffered.isNotEmpty
+        ? cachedOffered.where((e) => e.isPending).length
+        : (cachedCounts?.numberOfSuggestedMark ?? 0);
     _isLoadingBalance = _accountBalance == null;
     final avatarBytes = storage.DataCache.getCachedAvatarBytes();
     if (avatarBytes != null && avatarBytes.isNotEmpty) {
@@ -91,12 +98,20 @@ class _AppDrawerState extends State<AppDrawer> {
     try {
       final balanceFuture = CashinRequest.getCollectiveInvoiceBalance();
       final unreadFuture = MailRequest.getUnreadMessageCount();
-      final results = await Future.wait([balanceFuture, unreadFuture]);
+      final countsFuture = TasksRequest.getTaskCounts();
+      final results = await Future.wait([balanceFuture, unreadFuture, countsFuture]);
       if (mounted) {
+        final counts = results[2] as TaskCounts?;
+        final cachedOffered = OfferedGradesRequest.getCachedOfferedGrades();
         setState(() {
           _accountBalance = results[0] as double?;
           _accountCurrency = storage.DataCache.getAccountBalanceCurrency();
           _unreadCount = (results[1] as int?) ?? 0;
+          if (counts != null) {
+            _pendingOfferedGradesCount = counts.numberOfSuggestedMark;
+          } else if (cachedOffered.isNotEmpty) {
+            _pendingOfferedGradesCount = cachedOffered.where((e) => e.isPending).length;
+          }
           _isLoadingBalance = false;
         });
       }
@@ -119,10 +134,10 @@ class _AppDrawerState extends State<AppDrawer> {
   }
 
   Widget _buildVersionBadge(BuildContext context, bool hasUpdate, String? latestTag) {
-    final currVer = AppUpdater.installedVersion.isNotEmpty
-        ? AppUpdater.installedVersion
-        : "1.0.5";
-    final displayVer = currVer.startsWith('v') ? currVer : "v$currVer";
+    final currVer = AppUpdater.installedVersion;
+    final displayVer = currVer.isEmpty
+        ? "..."
+        : (currVer.startsWith('v') ? currVer : "v$currVer");
 
     if (hasUpdate && latestTag != null && latestTag.isNotEmpty) {
       final cleanLatest = latestTag.startsWith('v') ? latestTag : "v$latestTag";
@@ -653,6 +668,8 @@ class _AppDrawerState extends State<AppDrawer> {
                       leading: Icon(Icons.fact_check_rounded, color: const Color(0xFFF59E0B)),
                       title: Text(
                         'Kérdőívek & Teendők',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(color: AppColors.getTheme().textColor, fontWeight: FontWeight.w600),
                       ),
                       trailing: Icon(Icons.chevron_right_rounded, color: AppColors.getTheme().textColor.withValues(alpha: 0.3)),
@@ -662,6 +679,46 @@ class _AppDrawerState extends State<AppDrawer> {
                         Navigator.push(
                           context,
                           MaterialPageRoute(builder: (context) => const QuestionnairesPage()),
+                        );
+                      },
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.workspace_premium_rounded, color: Color(0xFF10B981)),
+                      title: Text(
+                        AppStrings.getLanguagePack().topmenu_OfferedGradesTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: AppColors.getTheme().textColor, fontWeight: FontWeight.w600),
+                      ),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (_pendingOfferedGradesCount > 0)
+                            Container(
+                              margin: const EdgeInsets.only(right: 6),
+                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFF59E0B),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                '$_pendingOfferedGradesCount',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w900,
+                                ),
+                              ),
+                            ),
+                          Icon(Icons.chevron_right_rounded, color: AppColors.getTheme().textColor.withValues(alpha: 0.3)),
+                        ],
+                      ),
+                      onTap: () {
+                        AppHaptics.lightImpact();
+                        Navigator.pop(context); // closes drawer
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(builder: (context) => const OfferedGradesPage()),
                         );
                       },
                     ),

@@ -10,7 +10,7 @@
     android:paddingRight="14dp"
     android:paddingBottom="14dp">
 
-    <!-- Felső információs sáv: Tiszta kategória címke + visszaszámláló pill -->
+    <!-- Felső információs sáv: Tiszta kategória címke + visszaszámláló pill / élő Chronometer -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -43,6 +43,22 @@
             android:textColor="#F59E0B"
             android:textSize="10sp"
             android:textStyle="bold" />
+
+        <Chronometer
+            android:id="@+id/widget_class_chronometer"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/widget_pill_accent"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingLeft="8dp"
+            android:paddingTop="2dp"
+            android:paddingRight="8dp"
+            android:paddingBottom="2dp"
+            android:textColor="#FBBF24"
+            android:textSize="10.5sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
     </LinearLayout>
 
     <!-- Fő tartalom: Nagy, hangsúlyos tantárgycím kiegyensúlyozott térrel -->

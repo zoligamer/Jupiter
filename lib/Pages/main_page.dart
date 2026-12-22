@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert' as conv;
 import 'dart:io';
 import 'dart:math';
 import 'dart:ui';
@@ -18,6 +19,8 @@ import 'package:jupiter/Misc/emojirich_text.dart';
 import 'package:jupiter/PaymentsElements/payment_element_widget.dart';
 import '../API/api_coms.dart' as api;
 import '../Misc/auto_updater.dart';
+import '../Models/custom_calendar_event.dart';
+import '../Widgets/custom_event_sheet.dart';
 import '../haptics.dart';
 import '../storage.dart' as storage;
 import '../TimetableElements/timetable_element_widget.dart' as t_table;
@@ -34,6 +37,7 @@ import 'package:timezone/timezone.dart' as tz;
 import '../Pages/startup_page.dart' as root_page;
 import '../Misc/app_drawer.dart';
 import '../Misc/background_service.dart';
+import '../Misc/notification_coordinator.dart';
 import '../Widgets/collective_account_card.dart';
 import '../local_file_actions.dart';
 import '../Widgets/app_tutorial_modal.dart';
@@ -66,6 +70,10 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
   }
 
   static BuildContext? getContext() => _instance?.context;
+  static int get currentWeekOffsetGlobal => _instance?.currentWeekOffset ?? 1;
+  static Future<void> reloadCustomSchedule() async {
+    await _instance?.reloadCustomScheduleAndWidgets();
+  }
 
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
 
@@ -196,24 +204,31 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
     api.Generic.setupDaylightSavingsTime();
 
     if(storage.DataCache.getHasICSFile() ?? false){
-      ICSCalendar.initialize();
+      ICSCalendar.initialize().then((_) {
+        if (mounted) {
+          reloadCustomScheduleAndWidgets();
+        }
+      });
     }
 
     Future.microtask(() async {
       await ToOfficeService.initialize();
       await ToOfficeService.checkAndResolveFacultyAsync();
-      ToOfficeService.fetchAndRefreshSchedule();
-      unawaited(api.MailRequest.bypassRequiredToReadMessages());
+      await storage.DataCache.checkAndRefreshNetwork();
+      if (storage.DataCache.isAutoNetworkAllowed()) {
+        ToOfficeService.fetchAndRefreshSchedule();
+        unawaited(api.MailRequest.bypassRequiredToReadMessages());
+      }
     });
 
-    _connectivitySubscription = Connectivity().onConnectivityChanged.listen((results) {
-      final hasConn = results.any((r) => r != ConnectivityResult.none);
+    _connectivitySubscription = Connectivity().onConnectivityChanged.listen((_) async {
+      await storage.DataCache.checkAndRefreshNetwork();
+      final hasConn = storage.DataCache.getHasNetwork();
       if (mounted) {
         setState(() {
           isCalendarOffline = !hasConn;
         });
-        if (hasConn) {
-          // Csendes háttérbeli frissítés kapcsolat visszatérésekor
+        if (storage.DataCache.isAutoNetworkAllowed()) {
           Future.microtask(() => onCalendarRefresh(false));
         }
       }
@@ -357,9 +372,17 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
     });
 
     _mailCheckTimer = Timer.periodic(const Duration(minutes: 5), (_) async {
-      if (mounted && (storage.DataCache.getNeedMessageNotifications() ?? true)) {
-        await fetchMails();
-        setupMails();
+      await storage.DataCache.checkAndRefreshNetwork();
+      if (mounted &&
+          storage.DataCache.isAutoNetworkAllowed() &&
+          (storage.DataCache.getNeedMessageNotifications() ?? true)) {
+        await fetchMails(force: true);
+        if (mounted) setupMails();
+        await WidgetDataService.updateAllWidgets(
+          calendarEntries: calendarEntries,
+          periods: periodEntries,
+          markbook: markbookEntries,
+        );
       }
     });
     Future.delayed(Duration.zero, ()async{
@@ -424,14 +447,11 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
         return;
       }
       setState(() {
-
-      });
-      Future.delayed(Duration.zero, (){
-        onCalendarRefresh(false);
-        onMarkbookRefresh();
-        onPaymentsRefresh();
-        onPeriodsRefresh();
-        onMailRefresh();
+        setupCalendar(currentWeekOffset == 1);
+        setupMarkbook();
+        setupPayments();
+        setupPeriods();
+        setupMails();
       });
     });
   }
@@ -442,6 +462,7 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
       ToOfficeService.reset();
       api.APISession.logout();
       await storage.DataCache.dataWipe();
+      await WidgetDataService.clearAllWidgets();
       await AppNotifications.cancelScheduledNotifs();
       await LocalFileActions.clearTempFiles();
     }).whenComplete((){
@@ -506,15 +527,18 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
 
   void _onSemesterChanged(){
     Future.delayed(Duration.zero, () async {
+      await storage.DataCache.checkAndRefreshNetwork();
       await storage.DataCache.setHasCachedMarkbook(0);
       await storage.DataCache.setHasCachedPeriods(0);
       await storage.DataCache.setHasCachedCalendar(0);
       await storage.DataCache.setHasCachedFirstWeekEpoch(0);
 
-      final firstWeekOfSemester = await api.InstitutesRequest.getFirstStudyweek();
-      if (firstWeekOfSemester != null) {
-        await storage.DataCache.setFirstWeekEpoch(firstWeekOfSemester);
-        storage.DataCache.setHasCachedFirstWeekEpoch(1);
+      if (storage.DataCache.getHasNetwork()) {
+        final firstWeekOfSemester = await api.InstitutesRequest.getFirstStudyweek();
+        if (firstWeekOfSemester != null) {
+          await storage.DataCache.setFirstWeekEpoch(firstWeekOfSemester);
+          storage.DataCache.setHasCachedFirstWeekEpoch(1);
+        }
       }
 
       if (mounted) {
@@ -526,7 +550,7 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
       await Future.wait([
         onMarkbookRefresh(),
         onPeriodsRefresh(),
-        onCalendarRefresh(false),
+        onCalendarRefresh(false, manual: true),
       ]);
     });
   }
@@ -1277,7 +1301,10 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
     }
 
     calendarTabViews.add(RefreshIndicator(
-      onRefresh: ()async{AppHaptics.lightImpact(); onCalendarRefresh(false);},
+      onRefresh: () async {
+        AppHaptics.lightImpact();
+        await onCalendarRefresh(false, manual: true);
+      },
       child: SingleChildScrollView(
         controller: _dayScrollControllers[dayIndex],
         physics: const AlwaysScrollableScrollPhysics(),
@@ -1799,6 +1826,7 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
   }
 
   void _setupMails({bool clearLoader = false}){
+    isLoadingMails = false;
     mailList.clear();
     allLoadedMailCount = mailEntries.length;
 
@@ -1999,46 +2027,72 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
     return true;
   }
 
+  Future<void> reloadCustomScheduleAndWidgets() async {
+    await _loadPermanentCalendarEntries(currentWeekOffset);
+    if (mounted) {
+      setupCalendar(currentWeekOffset == 1);
+      setState(() {});
+    }
+    await WidgetDataService.updateAllWidgets(
+      calendarEntries: calendarEntries,
+      periods: periodEntries,
+      markbook: markbookEntries,
+    );
+  }
+
   Future<bool> _loadPermanentCalendarEntries(int weekOffset) async {
+    if (storage.DataCache.getHasICSFile() ?? false) {
+      final weekMonday = CustomScheduleService.getMondayForWeekOffset(weekOffset);
+      final endOfTargetWeek = weekMonday.add(const Duration(days: 6, hours: 23, minutes: 59, seconds: 59, milliseconds: 999));
+      final baseIcs = ICSCalendar.getCalendarInterval(
+        weekMonday.millisecondsSinceEpoch,
+        endOfTargetWeek.millisecondsSinceEpoch,
+      );
+      calendarEntries = CustomScheduleService.mergeWithTimetable(baseIcs, weekOffset);
+      storage.DataCache.setHasCachedFirstWeekEpoch(1);
+      if (weekOffset == 1) {
+        Future.delayed(Duration.zero, () async {
+          await _setupClassesNotifications(_classesNotificationList);
+        });
+      }
+      return true;
+    }
+
     final activeTerm = storage.DataCache.getSelectedTermId() ?? '';
-    final cachedTerm = await storage.getString('CalendarCacheTermId');
     final bool hasNetwork = storage.DataCache.getHasNetwork();
+    final weekCache = storage.DataCache.getWeekCalendarCache(weekOffset, termId: activeTerm);
+    final List<api.CalendarEntry> baseLoaded = [];
 
-    final permKey = 'PermanentCalendar_w$weekOffset';
-    int? len = await storage.getInt('${permKey}_len');
-    String? permTerm = await storage.getString('${permKey}_term');
-
-    if (len == null || len <= 0) {
-      final weekKey = 'CachedCalendar_w$weekOffset';
-      len = await storage.getInt('${weekKey}_len');
-      if (len == null && weekOffset == 1) {
-        len = await storage.getInt('CachedCalendarLength');
+    if (weekCache != null && weekCache['entries'] is List) {
+      for (final item in (weekCache['entries'] as List)) {
+        final rawStr = item?.toString();
+        if (rawStr != null && rawStr.isNotEmpty) {
+          try {
+            baseLoaded.add(api.CalendarEntry('0', '0', 'NULL', 'NULL', false).fillWithExisting(rawStr));
+          } catch (_) {}
+        }
       }
     }
 
-    if (len != null && len > 0 && (permTerm == activeTerm || cachedTerm == activeTerm || activeTerm.isEmpty || !hasNetwork)) {
-      final List<api.CalendarEntry> loaded = [];
-      for (int i = 0; i < len; i++) {
-        final calEntry = await storage.getString('${permKey}_$i') ??
-            await storage.getString('CachedCalendar_w${weekOffset}_$i') ??
-            (weekOffset == 1 ? await storage.getString('CachedCalendar_$i') : null);
-        if (calEntry != null) {
-          loaded.add(api.CalendarEntry('0', '0', 'NULL', 'NULL', false).fillWithExisting(calEntry));
-        }
-      }
-      if (loaded.isNotEmpty) {
-        calendarEntries = loaded;
-        storage.DataCache.setHasCachedFirstWeekEpoch(1);
-        api.CalendarRequest.fillMissingDetails(calendarEntries, () {
-          if (mounted) setState(() {});
+    final merged = CustomScheduleService.mergeWithTimetable(baseLoaded, weekOffset);
+    final bool canUseEmptyBaseOffline = !hasNetwork || !storage.DataCache.isAutoNetworkAllowed();
+
+    if (baseLoaded.isNotEmpty || (merged.isNotEmpty && canUseEmptyBaseOffline)) {
+      calendarEntries = merged;
+      storage.DataCache.setHasCachedFirstWeekEpoch(1);
+      api.CalendarRequest.fillMissingDetails(calendarEntries, () {
+        if (mounted) setState(() {});
+      });
+      if (weekOffset == 1) {
+        Future.delayed(Duration.zero, () async {
+          await _setupClassesNotifications(_classesNotificationList);
         });
-        if (weekOffset == 1) {
-          Future.delayed(Duration.zero, () async {
-            await _setupClassesNotifications(_classesNotificationList);
-          });
-        }
-        return true;
       }
+      return true;
+    }
+
+    if (merged.isNotEmpty && calendarEntries.isEmpty) {
+      calendarEntries = merged;
     }
     return false;
   }
@@ -2049,7 +2103,7 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
     return list;
   }
 
-  Future<void> fetchCalendar({bool allowCache = true, bool silentRefreshIfOnline = true}) async{
+  Future<void> fetchCalendar({bool allowCache = true, bool silentRefreshIfOnline = true, bool manual = false}) async{
     if(storage.DataCache.getHasICSFile() ?? false){
       final DateTime now = DateTime.now();
       final mondayThisWeek = DateTime(now.year, now.month, now.day).subtract(Duration(days: now.weekday - 1));
@@ -2061,15 +2115,17 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
       final epochStart = startOfTargetWeek.millisecondsSinceEpoch;
       final epochEnd = endOfTargetWeek.millisecondsSinceEpoch;
 
-      calendarEntries.clear();
-      calendarEntries = ICSCalendar.getCalendarInterval(epochStart, epochEnd);
+      final icsEntries = ICSCalendar.getCalendarInterval(epochStart, epochEnd);
+      calendarEntries = CustomScheduleService.mergeWithTimetable(icsEntries, currentWeekOffset);
 
       storage.DataCache.setHasCachedFirstWeekEpoch(1);
       return;
     }
 
     final activeTerm = storage.DataCache.getSelectedTermId() ?? '';
+    await storage.DataCache.checkAndRefreshNetwork();
     final bool hasNetwork = storage.DataCache.getHasNetwork();
+    final bool allowAuto = manual ? hasNetwork : storage.DataCache.isAutoNetworkAllowed();
 
     // 1. Helyi tárolóból betöltés offline használathoz és azonnali megjelenítéshez (~0.05s)
     if (allowCache) {
@@ -2077,24 +2133,30 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
       if (loaded) {
         isCalendarOffline = !hasNetwork;
 
-        // Azonnali megjelenítés a felületen
         if (mounted) {
           _setupCalendar(currentWeekOffset == 1);
           canDoCalendarPaging = true;
           setupCalendarController(false, false);
         }
 
-        // Ha offline vagy nem kérünk csendes frissítést, kész vagyunk
-        if (!hasNetwork || !silentRefreshIfOnline) {
+        if (!allowAuto || !silentRefreshIfOnline) {
           return;
         }
       }
     }
 
-    // 2. Ha nincs internet kapcsolat
-    if (!hasNetwork) {
-      isCalendarOffline = true;
-      if (mounted) setState(() {});
+    // 2. Ha nincs internet vagy adatforgalom-kímélő mód tiltja az automata letöltést
+    if (!hasNetwork || !allowAuto) {
+      isCalendarOffline = !hasNetwork;
+      calendarEntries = CustomScheduleService.mergeWithTimetable(
+        calendarEntries.where((e) => !CustomScheduleService.isCustomCalendarEntry(e)).toList(),
+        currentWeekOffset,
+      );
+      if (mounted) {
+        _setupCalendar(currentWeekOffset == 1);
+        canDoCalendarPaging = true;
+        setupCalendarController(false, false);
+      }
       return;
     }
 
@@ -2108,42 +2170,26 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
         ),
       );
       final list = api.CalendarRequest.getCalendarEntriesFromJSON(request);
+      final existingNonCustom = calendarEntries.where((e) => !CustomScheduleService.isCustomCalendarEntry(e)).toList();
 
       // Smart Dual-Cache: SOHA ne írjuk felül 0/üres adattal a meglévő naptárat!
       if (list.isNotEmpty) {
-        final bool changed = !_isCalendarIdentical(calendarEntries, list);
-        calendarEntries = list;
+        final bool changed = !_isCalendarIdentical(existingNonCustom, list) ||
+            storage.DataCache.getWeekCalendarCache(currentWeekOffset, termId: activeTerm) == null;
+        calendarEntries = CustomScheduleService.mergeWithTimetable(list, currentWeekOffset);
         isCalendarOffline = false;
 
         api.CalendarRequest.fillMissingDetails(calendarEntries, () {
           if (mounted) setState(() {});
         });
 
-        // Smart comparison: csak akkor írunk háttértárba, ha valóban változott (~1ms check)
         if (changed) {
-          // 1. Tartós tárolás (Permanent cache)
-          final permKey = 'PermanentCalendar_w$currentWeekOffset';
-          await storage.saveInt('${permKey}_len', calendarEntries.length);
-          await storage.saveString('${permKey}_term', activeTerm);
-          for (int i = 0; i < calendarEntries.length; i++) {
-            await storage.saveString('${permKey}_$i', calendarEntries[i].toString());
-          }
-
-          // 2. Átmeneti munkamenet tárolás (Session cache)
-          final weekKey = 'CachedCalendar_w$currentWeekOffset';
-          await storage.saveInt('${weekKey}_len', calendarEntries.length);
-          for (int i = 0; i < calendarEntries.length; i++) {
-            await storage.saveString('${weekKey}_$i', calendarEntries[i].toString());
-          }
-
+          await storage.DataCache.setWeekCalendarCache(
+            currentWeekOffset,
+            activeTerm,
+            list.map((e) => e.toString()).toList(),
+          );
           if (currentWeekOffset == 1) {
-            await storage.saveInt('CachedCalendarLength', calendarEntries.length);
-            await storage.saveString('CalendarCacheTermId', activeTerm);
-            for (int i = 0; i < calendarEntries.length; i++) {
-              await storage.saveString('CachedCalendar_$i', calendarEntries[i].toString());
-            }
-            final now = DateTime.now();
-            await storage.saveString('CalendarCacheTime', DateTime(now.year, now.month, now.day, 0, 0, 0).toString());
             await storage.DataCache.setHasCachedCalendar(1);
           }
         }
@@ -2156,53 +2202,64 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
           Future.delayed(Duration.zero, () async {
             await _setupClassesNotifications(_classesNotificationList);
           });
-          // Két hét előreolvasása a hálózatról a háttérben (gyors és akadásmentes lapozáshoz)
+          await WidgetDataService.updateAllWidgets(
+            calendarEntries: calendarEntries,
+            periods: periodEntries,
+            markbook: markbookEntries,
+          );
+          // Következő hét előreolvasása titkosított gyorsítótárba
           Future.microtask(() async {
             try {
               final nextWeekEntries = await fetchCalendarToList(1);
               if (nextWeekEntries.isNotEmpty) {
-                final permKey2 = 'PermanentCalendar_w2';
-                await storage.saveInt('${permKey2}_len', nextWeekEntries.length);
-                for (int i = 0; i < nextWeekEntries.length; i++) {
-                  await storage.saveString('${permKey2}_$i', nextWeekEntries[i].toString());
-                }
+                await storage.DataCache.setWeekCalendarCache(
+                  2,
+                  activeTerm,
+                  nextWeekEntries.map((e) => e.toString()).toList(),
+                );
+                await WidgetDataService.updateAllWidgets(
+                  calendarEntries: calendarEntries,
+                  periods: periodEntries,
+                  markbook: markbookEntries,
+                );
               }
             } catch (_) {}
           });
         }
       } else {
-        // A szerver válaszolt, de nincs óra erre a hétre (vagy üres lista):
         final hasNetworkNow = storage.DataCache.getHasNetwork();
         if (hasNetworkNow && request.isNotEmpty && request != "ERROR" && !request.contains('"statusCode": 401')) {
           isCalendarOffline = false;
         } else {
           isCalendarOffline = true;
         }
-        if (calendarEntries.isEmpty) {
+        if (existingNonCustom.isEmpty) {
           final restored = await _loadPermanentCalendarEntries(currentWeekOffset);
-          if (restored && mounted) {
-            setupCalendar(currentWeekOffset == 1);
-          } else if (mounted) {
-            // Ha a szerver üres listát adott (pl. szünet) ÉS nincs cache sem,
-            // akkor is fel kell építeni a naptárat (szabadnap), hogy a betöltés eltűnjön
+          if (!restored) {
+            calendarEntries = CustomScheduleService.mergeWithTimetable([], currentWeekOffset);
+          }
+          if (mounted) {
             setupCalendar(currentWeekOffset == 1);
           }
-        } else if (mounted) {
-          setState(() {});
+        } else {
+          calendarEntries = CustomScheduleService.mergeWithTimetable(existingNonCustom, currentWeekOffset);
+          if (mounted) setState(() {});
         }
       }
     } catch (e) {
       debugPrint("Hiba a naptár hálózati lekérésekor: $e");
       isCalendarOffline = true;
-      if (calendarEntries.isEmpty) {
+      final existingNonCustom = calendarEntries.where((e) => !CustomScheduleService.isCustomCalendarEntry(e)).toList();
+      if (existingNonCustom.isEmpty) {
         final restored = await _loadPermanentCalendarEntries(currentWeekOffset);
-        if (restored && mounted) {
-          setupCalendar(currentWeekOffset == 1);
-        } else if (mounted) {
-          setupCalendar(currentWeekOffset == 1);
+        if (!restored) {
+          calendarEntries = CustomScheduleService.mergeWithTimetable([], currentWeekOffset);
         }
-      } else if (mounted) {
-        setState(() {});
+      } else {
+        calendarEntries = CustomScheduleService.mergeWithTimetable(existingNonCustom, currentWeekOffset);
+      }
+      if (mounted) {
+        setupCalendar(currentWeekOffset == 1);
       }
     }
   }
@@ -2211,38 +2268,36 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
     // 0. Biztosítjuk a valós idejű hálózati állapotot
     await storage.DataCache.checkAndRefreshNetwork();
 
-    // 1. Azonnali helyi megjelenítés cache-ből (0ms késleltetés a felületen)
+    // 1. Azonnali helyi megjelenítés titkosított cache-ből (0ms késleltetés a felületen)
     await fetchMarkbook(forceOnline: false);
-    setupMarkbook();
+    if (mounted) setupMarkbook();
     await fetchPayments(forceOnline: false);
-    setupPayments();
+    if (mounted) setupPayments();
     await fetchPeriods(forceOnline: false);
-    setupPeriods();
+    if (mounted) setupPeriods();
     await fetchMails(force: false);
-    setupMails();
+    if (mounted) setupMails();
 
-    // Azonnali widget frissítés helyi cache adatokkal (0ms)
-    WidgetDataService.updateAllWidgets(
+    // Azonnali widget frissítés helyi cache adatokkal + egyéni eseményekkel
+    await WidgetDataService.updateAllWidgets(
       calendarEntries: calendarEntries,
       periods: periodEntries,
       markbook: markbookEntries,
     );
 
-    // 2. Ha van internet, szekvenciális szerver-szinkronizáció token védelemmel
-    if (storage.DataCache.getHasNetwork()) {
+    // 2. Ha megengedett az automata szinkron (van net + nincs aktív mobilnetes adatforgalom-kímélő mód)
+    if (storage.DataCache.isAutoNetworkAllowed()) {
       try {
         await api.Generic.getSafeAccessToken();
 
-        // Naptár és vizsgák (ha még üres)
-        if (calendarEntries.isEmpty) {
-          await fetchCalendar(allowCache: false, silentRefreshIfOnline: true);
-          setupCalendar(true);
-        }
+        await fetchCalendar(allowCache: true, silentRefreshIfOnline: true);
+        if (mounted) setupCalendar(true);
+
         if (storage.DataCache.getNeedExamNotifications() ?? false) {
           await _skimForExams();
         }
 
-        // Párhuzamosított háttérlekérdezések miután az órarend már megjelent (gyors betöltés)
+        // Párhuzamosított háttérlekérdezések (hibánál a cache megmarad!)
         await Future.wait([
           fetchMails(force: true).then((_) {
             if (mounted) setupMails();
@@ -2260,15 +2315,25 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
             if (mounted) setupPeriods();
           }).catchError((e) => debugPrint("fetchPeriods háttérhiba: $e")),
 
+          api.TasksRequest.getTaskCounts().then((counts) async {
+            if (counts != null) {
+              await NotificationCoordinator.checkAndNotifyOfferedGrades(
+                hintedSuggestedMarkCount: counts.numberOfSuggestedMark,
+              );
+            }
+          }).catchError((e) {
+            debugPrint("getTaskCounts háttérhiba: $e");
+          }),
+
           api.TasksRequest.getTasks().catchError((e) {
             debugPrint("fetchTasks háttérhiba: $e");
-            return <api.TaskItem>[];
+            return null;
           }),
         ]);
       } catch (e) {
         debugPrint("Hiba az indításkori háttér-előreolvasás során: $e");
       } finally {
-        WidgetDataService.updateAllWidgets(
+        await WidgetDataService.updateAllWidgets(
           calendarEntries: calendarEntries,
           periods: periodEntries,
           markbook: markbookEntries,
@@ -2291,199 +2356,218 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
   }
 
   Future<void> fetchMarkbook({bool forceOnline = false}) async{
-    markbookEntries.clear();
-    bool hasCachedMarkbook= storage.DataCache.getHasCachedMarkbook() ?? false;
-    final cacheTime = await storage.getString('MarkbookCacheTime');
-    final cachedTerm = await storage.getString('MarkbookCacheTermId');
     final currentTerm = storage.DataCache.getSelectedTermId() ?? '';
-
-    if(!hasCachedMarkbook && !storage.DataCache.getHasNetwork()){
-      return;
-    }
-
-    // if we had a save, and the cached value is not older than a day, and term matches, we can load that up
-    if(!forceOnline && hasCachedMarkbook && (cachedTerm == currentTerm || currentTerm.isEmpty) && cacheTime != null && (DateTime.now().millisecondsSinceEpoch - DateTime.parse(cacheTime).millisecondsSinceEpoch) < const Duration(hours: 24).inMilliseconds) {
-      final len = await storage.getInt('CachedMarkbookLength');
-      if (len != null && len > 0) {
-        for(int i = 0; i < len; i++){
-          final calEntry = await storage.getString('CachedMarkbook_$i');
-          if (calEntry != null) {
-            markbookEntries.add(api.Subject(false, 0, 'NULL', 0, 0, 0).fillWithExisting(calEntry));
-          }
-        }
-        if (markbookEntries.isNotEmpty) {
-          creditProgress = await api.MarkbookRequest.getCreditProgress();
-          return;
-        }
-      }
-    }
+    final bool hasNetwork = storage.DataCache.getHasNetwork();
 
     if (!forceOnline) {
-      return;
-    }
-
-    //otherwise, just fetch again
-    final request = await api.MarkbookRequest.getMarkbookSubjects(termId: currentTerm.isNotEmpty ? currentTerm : null);
-    if(request == null || request.isEmpty){
-      markbookEntries = [];
+      final raw = storage.DataCache.getCachedMarkbookRaw();
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final dec = conv.jsonDecode(raw);
+          if (dec is Map) {
+            final cachedTerm = dec['termId']?.toString() ?? '';
+            final entries = dec['entries'];
+            if ((cachedTerm == currentTerm || currentTerm.isEmpty || !hasNetwork) && entries is List) {
+              final loaded = <api.Subject>[];
+              for (final item in entries) {
+                if (item != null) {
+                  loaded.add(api.Subject(false, 0, 'NULL', 0, 0, 0).fillWithExisting(item.toString()));
+                }
+              }
+              if (loaded.isNotEmpty) {
+                markbookEntries = loaded;
+              }
+            }
+          }
+        } catch (e) {
+          debugPrint("Markbook cache parse hiba: $e");
+        }
+      }
       creditProgress = await api.MarkbookRequest.getCreditProgress();
       return;
     }
-    markbookEntries = request;
+
+    if (!hasNetwork) return;
+
+    final request = await api.MarkbookRequest.getMarkbookSubjects(termId: currentTerm.isNotEmpty ? currentTerm : null);
     creditProgress = await api.MarkbookRequest.getCreditProgress();
 
+    if (request == null) {
+      return;
+    }
+    if (request.isEmpty && markbookEntries.isNotEmpty) {
+      return;
+    }
+
+    markbookEntries = request;
     if (markbookEntries.isNotEmpty) {
-      storage.saveInt('CachedMarkbookLength', markbookEntries.length);
-      for (int i = 0; i < markbookEntries.length; i++) {
-        storage.saveString('CachedMarkbook_$i', markbookEntries[i].toString());
-      }
-      storage.saveString('MarkbookCacheTime', DateTime.now().toString());
-      storage.saveString('MarkbookCacheTermId', currentTerm);
-      storage.DataCache.setHasCachedMarkbook(1);
+      await storage.DataCache.setCachedMarkbookRaw(conv.jsonEncode({
+        'termId': currentTerm,
+        'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
+        'entries': markbookEntries.map((e) => e.toString()).toList(),
+      }));
     }
   }
 
   Future<void> fetchPayments({bool forceOnline = false}) async{
-    paymentsEntries.clear();
-    bool hasCachedPayments = storage.DataCache.getHasCachedPayments() ?? false;
-
-    final cacheTime = await storage.getString('PaymentsCacheTime');
-
-    if(!hasCachedPayments && !storage.DataCache.getHasNetwork()){
-      return;
-    }
-
-    // if we had a save, and the cached value is not older than a day, we can load that up
-    if(!forceOnline && hasCachedPayments && cacheTime != null && (DateTime.now().millisecondsSinceEpoch - DateTime.parse(cacheTime).millisecondsSinceEpoch) < const Duration(hours: 24).inMilliseconds) {
-      final len = await storage.getInt('CachedPaymentsLength');
-      if (len != null && len > 0) {
-        for(int i = 0; i < len; i++){
-          final calEntry = await storage.getString('CachedPayments_$i');
-          if (calEntry != null) {
-            final entry = api.CashinEntry(0, 0, "ERROR", "ERROR", "").fillWithExisting(calEntry);
-            paymentsEntries.add(entry);
+    if (!forceOnline) {
+      final raw = storage.DataCache.getCachedPaymentsRaw();
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final dec = conv.jsonDecode(raw);
+          if (dec is Map && dec['entries'] is List) {
+            final loaded = <api.CashinEntry>[];
+            for (final item in (dec['entries'] as List)) {
+              if (item != null) {
+                loaded.add(api.CashinEntry(0, 0, "ERROR", "ERROR", "").fillWithExisting(item.toString()));
+              }
+            }
+            if (loaded.isNotEmpty) {
+              paymentsEntries = loaded;
+            }
           }
-        }
-        if (paymentsEntries.isNotEmpty) {
-          return;
+        } catch (e) {
+          debugPrint("Payments cache parse hiba: $e");
         }
       }
-    }
-
-    if (!forceOnline) {
       return;
     }
 
-    //otherwise, just fetch again
+    if (!storage.DataCache.getHasNetwork()) return;
+
     final request = await api.CashinRequest.getAllCashins();
     await api.CashinRequest.getCollectiveInvoiceBalance();
-    if(request == null || request.isEmpty){
-      paymentsEntries = [];
+    if (request == null) {
       return;
     }
-    paymentsEntries = request;
+    if (request.isEmpty && paymentsEntries.isNotEmpty) {
+      return;
+    }
 
+    paymentsEntries = request;
     if (paymentsEntries.isNotEmpty) {
-      storage.saveInt('CachedPaymentsLength', paymentsEntries.length);
-      for (int i = 0; i < paymentsEntries.length; i++) {
-        storage.saveString('CachedPayments_$i', paymentsEntries[i].toString());
-      }
-      storage.saveString('PaymentsCacheTime', DateTime.now().toString());
-      storage.DataCache.setHasCachedPayments(1);
+      await storage.DataCache.setCachedPaymentsRaw(conv.jsonEncode({
+        'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
+        'entries': paymentsEntries.map((e) => e.toString()).toList(),
+      }));
     }
   }
 
   Future<void> fetchPeriods({bool forceOnline = false}) async{
-    periodEntries.clear();
-    bool hasCachedPeriods = storage.DataCache.getHasCachedPeriods() ?? false;
-
-    final cacheTime = await storage.getString('PeriodsCacheTime');
-    final cachedTerm = await storage.getString('PeriodsCacheTermId');
     final currentTerm = storage.DataCache.getSelectedTermId() ?? '';
-
-    if(!hasCachedPeriods && !storage.DataCache.getHasNetwork()){
-      return;
-    }
-
-    // if we had a save, and the cached value is not older than a day, and term matches, we can load that up
-    if(!forceOnline && hasCachedPeriods && (cachedTerm == currentTerm || currentTerm.isEmpty) && cacheTime != null && (DateTime.now().millisecondsSinceEpoch - DateTime.parse(cacheTime).millisecondsSinceEpoch) < const Duration(hours: 24).inMilliseconds) {
-      final len = await storage.getInt('CachedPeriodsLength');
-      if (len != null && len > 0) {
-        for(int i = 0; i < len; i++){
-          final calEntry = await storage.getString('CachedPeriods_$i');
-          if (calEntry != null) {
-            final entry = api.PeriodEntry("ERROR", 0, 0, 0).fillWithExisting(calEntry);
-            periodEntries.add(entry);
-          }
-        }
-        if (periodEntries.isNotEmpty) {
-          return;
-        }
-      }
-    }
+    final bool hasNetwork = storage.DataCache.getHasNetwork();
 
     if (!forceOnline) {
-      return;
-    }
-
-    //otherwise, just fetch again
-    final request = await api.PeriodsRequest.getPeriods(termId: currentTerm.isNotEmpty ? currentTerm : null);
-    if(request == null || request.isEmpty){
-      periodEntries = [];
-      return;
-    }
-    periodEntries = request;
-
-    if (periodEntries.isNotEmpty) {
-      storage.saveInt('CachedPeriodsLength', periodEntries.length);
-      for (int i = 0; i < periodEntries.length; i++) {
-        storage.saveString('CachedPeriods_$i', periodEntries[i].toString());
+      final raw = storage.DataCache.getCachedPeriodsRaw();
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final dec = conv.jsonDecode(raw);
+          if (dec is Map) {
+            final cachedTerm = dec['termId']?.toString() ?? '';
+            final entries = dec['entries'];
+            if ((cachedTerm == currentTerm || currentTerm.isEmpty || !hasNetwork) && entries is List) {
+              final loaded = <api.PeriodEntry>[];
+              for (final item in entries) {
+                if (item != null) {
+                  loaded.add(api.PeriodEntry("ERROR", 0, 0, 0).fillWithExisting(item.toString()));
+                }
+              }
+              if (loaded.isNotEmpty) {
+                periodEntries = loaded;
+              }
+            }
+          }
+        } catch (e) {
+          debugPrint("Periods cache parse hiba: $e");
+        }
       }
-      storage.saveString('PeriodsCacheTime', DateTime.now().toString());
-      storage.saveString('PeriodsCacheTermId', currentTerm);
-      storage.DataCache.setHasCachedPeriods(1);
+      return;
+    }
+
+    if (!hasNetwork) return;
+
+    final request = await api.PeriodsRequest.getPeriods(termId: currentTerm.isNotEmpty ? currentTerm : null);
+    if (request == null) {
+      return;
+    }
+    if (request.isEmpty && periodEntries.isNotEmpty) {
+      return;
+    }
+
+    periodEntries = request;
+    if (periodEntries.isNotEmpty) {
+      await storage.DataCache.setCachedPeriodsRaw(conv.jsonEncode({
+        'termId': currentTerm,
+        'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
+        'entries': periodEntries.map((e) => e.toString()).toList(),
+      }));
     }
   }
 
   int currentMailPage = 1;
   bool currentMailLoadingDebounce = false;
+  bool isLoadingMails = true;
   late ScrollController currentMailPageController;
   Future<void> fetchMails({bool force = false, bool isPaging = false})async{
-    bool hasCachedMails = storage.DataCache.getHasCachedMail() ?? false;
-
-    final cacheTime = await storage.getString('MailCacheTime');
-
-    if(!hasCachedMails && !storage.DataCache.getHasNetwork() && !force){
-      return;
-    }
-
-    if(!force && !isPaging && hasCachedMails && cacheTime != null && (DateTime.now().millisecondsSinceEpoch - DateTime.parse(cacheTime).millisecondsSinceEpoch) < const Duration(hours: 24).inMilliseconds) {
-      final len = await storage.getInt('CachedMailsLength');
-      unreadMailCount = (await storage.getInt('CachedMailsUnread')) ?? 0;
-      totalMailCount = (await storage.getInt('CachedMailsTotal')) ?? 0;
-      mailEntries.clear();
-      for(int i = 0; i < (len ?? 0); i++){
-        final calEntry = await storage.getString('CachedMails_$i');
-        if (calEntry != null) {
-          mailEntries.add(api.MailEntry("ERROR", "ERROR", "ERROR", 0, false,"").fillWithExisting(calEntry));
+    if (!force && !isPaging) {
+      final raw = storage.DataCache.getCachedMailsRaw();
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final dec = conv.jsonDecode(raw);
+          if (dec is Map && dec['entries'] is List) {
+            final loaded = <api.MailEntry>[];
+            for (final item in (dec['entries'] as List)) {
+              if (item != null) {
+                loaded.add(api.MailEntry("ERROR", "ERROR", "ERROR", 0, false, "").fillWithExisting(item.toString()));
+              }
+            }
+            if (loaded.isNotEmpty) {
+              mailEntries = loaded;
+            }
+            final cachedUnread = (dec['unread'] as num?)?.toInt() ?? 0;
+            final cachedTotal = (dec['total'] as num?)?.toInt() ?? mailEntries.length;
+            final localUnread = mailEntries.where((m) => !m.isRead).length;
+            unreadMailCount = localUnread > 0 ? localUnread : cachedUnread;
+            totalMailCount = cachedTotal;
+            storage.DataCache.setUnreadMailCount(unreadMailCount);
+          }
+        } catch (e) {
+          debugPrint("Mails cache parse hiba: $e");
         }
       }
-      final localUnread = mailEntries.where((m) => !m.isRead).length;
-      unreadMailCount = localUnread > 0 ? localUnread : unreadMailCount;
-      storage.DataCache.setUnreadMailCount(unreadMailCount);
+      isLoadingMails = false;
       return;
     }
 
-    if (!force && !isPaging) {
+    if (!storage.DataCache.getHasNetwork()) {
+      isLoadingMails = false;
       return;
     }
 
     int targetPage = isPaging ? (currentMailPage + 1) : 1;
     final request = await api.MailRequest.getMails(targetPage);
-    if(request == null || request.isEmpty){
+    if (request == null) {
+      isLoadingMails = false;
+      return;
+    }
+    if (request.isEmpty) {
       if (isPaging) {
         hasMoreMails = false;
+      } else {
+        mailEntries.clear();
+        currentMailPage = 1;
+        hasMoreMails = false;
+        unreadMailCount = 0;
+        totalMailCount = 0;
+        storage.DataCache.setUnreadMailCount(0);
+        await storage.DataCache.setCachedMailsRaw(conv.jsonEncode({
+          'unread': 0,
+          'total': 0,
+          'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
+          'entries': const [],
+        }));
       }
+      isLoadingMails = false;
       return;
     }
 
@@ -2491,36 +2575,9 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
       hasMoreMails = false;
     }
 
-    // Új olvasatlan üzenetek figyelése és helyi értesítés küldése (csak nem-lapozott hívás esetén)
-    if (!isPaging && (storage.DataCache.getNeedMessageNotifications() ?? true)) {
-      final lastKnownTopId = await storage.getString('LastKnownTopMailId');
-      if (lastKnownTopId != null && lastKnownTopId.isNotEmpty) {
-        final newUnreadMails = <api.MailEntry>[];
-        for (final mail in request) {
-          if (mail.ID == lastKnownTopId) break;
-          if (!mail.isRead) {
-            newUnreadMails.add(mail);
-          }
-        }
-        if (newUnreadMails.isNotEmpty) {
-          if (newUnreadMails.length == 1) {
-            final m = newUnreadMails.first;
-            AppNotifications.showNotification(
-              "Új Neptun üzenet",
-              "${m.senderName}: ${m.subject}",
-            );
-          } else {
-            final m = newUnreadMails.first;
-            AppNotifications.showNotification(
-              "Új Neptun üzenetek (${newUnreadMails.length})",
-              "${m.senderName}: ${m.subject} és még ${newUnreadMails.length - 1} új üzenet",
-            );
-          }
-        }
-      }
-      if (request.isNotEmpty) {
-        await storage.saveString('LastKnownTopMailId', request.first.ID);
-      }
+    // Új olvasatlan üzenetek figyelése és egyszeri, izolátumok közötti szinkronizált értesítés küldése
+    if (!isPaging) {
+      await NotificationCoordinator.notifyIfNewMails(request);
     }
 
     if (isPaging) {
@@ -2543,17 +2600,13 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
     unreadMailCount = (nums.isNotEmpty && nums[0] > 0) ? nums[0] : localUnread;
     totalMailCount = (nums.length > 1 && nums[1] > 0) ? nums[1] : mailEntries.length;
 
-    storage.saveInt('CachedMailsLength', mailEntries.length);
-    storage.saveInt('CachedMailsUnread', unreadMailCount);
-    storage.saveInt('CachedMailsTotal', totalMailCount);
     storage.DataCache.setUnreadMailCount(unreadMailCount);
-
-    for (int i = 0; i < mailEntries.length; i++) {
-      storage.saveString('CachedMails_$i', mailEntries[i].toString());
-    }
-    storage.saveString('MailCacheTime', DateTime.now().toString());
-
-    storage.DataCache.setHasCachedMail(1);
+    await storage.DataCache.setCachedMailsRaw(conv.jsonEncode({
+      'unread': unreadMailCount,
+      'total': totalMailCount,
+      'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
+      'entries': mailEntries.map((e) => e.toString()).toList(),
+    }));
   }
 
   Timer? _calendarTimer;
@@ -2566,7 +2619,7 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
 
   bool _noRefreshCalendar = false;
 
-  Future<void> onCalendarRefresh(bool isPaging) async{
+  Future<void> onCalendarRefresh(bool isPaging, {bool manual = false}) async{
     if(_noRefreshCalendar){
       Future.delayed(const Duration(seconds: 2), (){
         _noRefreshCalendar = false;
@@ -2575,9 +2628,6 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
     if(_calendarDebounce || _noRefreshCalendar){
       return;
     }
-    _calendarTimer?.cancel();
-    _mailCheckTimer?.cancel();
-    WidgetsBinding.instance.removeObserver(this);
     _calendarDebounce = true;
     keepHomeButtonHidden = false;
     setState(() {
@@ -2586,13 +2636,17 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
       if (isPaging) {
         isLoadingCalendar = false;
       } else {
-        isLoadingCalendar = true;
+        isLoadingCalendar = calendarEntries.isEmpty;
       }
     });
 
     try {
-      await fetchCalendar(allowCache: isPaging, silentRefreshIfOnline: true);
-      setupCalendar(false);
+      await fetchCalendar(
+        allowCache: isPaging || !manual,
+        silentRefreshIfOnline: manual || storage.DataCache.isAutoNetworkAllowed(),
+        manual: manual,
+      );
+      setupCalendar(currentWeekOffset == 1);
     } catch (e) {
       debugPrint("Hiba az onCalendarRefresh során: $e");
     } finally {
@@ -2614,16 +2668,21 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
         _noRefreshMarkbook = false;
       });
     }
+    await storage.DataCache.checkAndRefreshNetwork();
     if(!storage.DataCache.getHasNetwork() || _markbookDebounce || _noRefreshMarkbook){
+      if (!storage.DataCache.getHasNetwork()) {
+        Fluttertoast.showToast(msg: 'Offline mód – gyorsítótárazott tárgyak láthatók.');
+      }
       return;
     }
     _markbookDebounce = true;
-    clearMarkbook();
-    await storage.DataCache.setHasCachedMarkbook(0);
-    await api.TermsRequest.getTerms(forceRefresh: true);
-    await fetchMarkbook(forceOnline: true);
-    setupMarkbook();
-    _markbookDebounce = false;
+    try {
+      await api.TermsRequest.getTerms(forceRefresh: true);
+      await fetchMarkbook(forceOnline: true);
+      if (mounted) setupMarkbook();
+    } finally {
+      _markbookDebounce = false;
+    }
   }
 
   bool _paymentsDebounce = false;
@@ -2635,15 +2694,20 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
         _noRefreshPayments = false;
       });
     }
+    await storage.DataCache.checkAndRefreshNetwork();
     if(!storage.DataCache.getHasNetwork() || _paymentsDebounce || _noRefreshPayments){
+      if (!storage.DataCache.getHasNetwork()) {
+        Fluttertoast.showToast(msg: 'Offline mód – gyorsítótárazott pénzügyek láthatók.');
+      }
       return;
     }
     _paymentsDebounce = true;
-    clearPayments();
-    await storage.DataCache.setHasCachedPayments(0);
-    await fetchPayments(forceOnline: true);
-    setupPayments();
-    _paymentsDebounce = false;
+    try {
+      await fetchPayments(forceOnline: true);
+      if (mounted) setupPayments();
+    } finally {
+      _paymentsDebounce = false;
+    }
   }
 
   bool _periodsDebounce = false;
@@ -2655,16 +2719,26 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
         _noRefreshPeriods = false;
       });
     }
+    await storage.DataCache.checkAndRefreshNetwork();
     if(!storage.DataCache.getHasNetwork() || _periodsDebounce || _noRefreshPeriods){
+      if (!storage.DataCache.getHasNetwork()) {
+        Fluttertoast.showToast(msg: 'Offline mód – gyorsítótárazott időszakok láthatók.');
+      }
       return;
     }
     _periodsDebounce = true;
-    clearPeriods();
-    await storage.DataCache.setHasCachedPeriods(0);
-    await api.TermsRequest.getTerms(forceRefresh: true);
-    await fetchPeriods(forceOnline: true);
-    setupPeriods();
-    _periodsDebounce = false;
+    try {
+      await api.TermsRequest.getTerms(forceRefresh: true);
+      await fetchPeriods(forceOnline: true);
+      if (mounted) setupPeriods();
+      await WidgetDataService.updateAllWidgets(
+        calendarEntries: calendarEntries,
+        periods: periodEntries,
+        markbook: markbookEntries,
+      );
+    } finally {
+      _periodsDebounce = false;
+    }
   }
 
   bool _mailsDebounce = false;
@@ -2676,15 +2750,35 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
         _noRefreshMail = false;
       });
     }
+    await storage.DataCache.checkAndRefreshNetwork();
     if(!storage.DataCache.getHasNetwork() || _mailsDebounce || _noRefreshMail){
+      if (!storage.DataCache.getHasNetwork()) {
+        if (mounted) {
+          isLoadingMails = false;
+          setupMails();
+        }
+        Fluttertoast.showToast(msg: 'Offline mód – gyorsítótárazott üzenetek láthatók.');
+      }
       return;
     }
     _mailsDebounce = true;
-    clearMails();
-    await storage.DataCache.setHasCachedMail(0);
-    await fetchMails(force: true);
-    setupMails();
-    _mailsDebounce = false;
+    if (mailEntries.isEmpty && mounted) {
+      setState(() {
+        isLoadingMails = true;
+      });
+    }
+    try {
+      await fetchMails(force: true);
+      await WidgetDataService.updateAllWidgets(
+        calendarEntries: calendarEntries,
+        periods: periodEntries,
+        markbook: markbookEntries,
+      );
+    } finally {
+      isLoadingMails = false;
+      _mailsDebounce = false;
+      if (mounted) setupMails();
+    }
   }
 
   DateTime getClosestMondayTo(DateTime time){
@@ -2727,11 +2821,47 @@ class HomePageState extends State<HomePage> with TickerProviderStateMixin, Widge
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
+      unawaited(WidgetDataService.updateAllWidgets(
+        calendarEntries: calendarEntries,
+        periods: periodEntries,
+        markbook: markbookEntries,
+      ));
+      return;
+    }
+
     if (state == AppLifecycleState.resumed) {
       Future.microtask(() async {
-        if (mounted && (storage.DataCache.getNeedMessageNotifications() ?? true)) {
-          await fetchMails();
-          setupMails();
+        await storage.DataCache.checkAndRefreshNetwork();
+        if (mounted) {
+          _setupCalendar(currentWeekOffset == 1);
+          setState(() {
+            isCalendarOffline = !storage.DataCache.getHasNetwork();
+          });
+        }
+        await WidgetDataService.updateAllWidgets(
+          calendarEntries: calendarEntries,
+          periods: periodEntries,
+          markbook: markbookEntries,
+        );
+
+        if (storage.DataCache.isAutoNetworkAllowed()) {
+          await fetchCalendar(allowCache: true, silentRefreshIfOnline: true);
+          if (mounted) setupCalendar(currentWeekOffset == 1);
+          await fetchMails(force: true);
+          if (mounted) setupMails();
+          await fetchPeriods(forceOnline: true);
+          if (mounted) setupPeriods();
+          final taskCounts = await api.TasksRequest.getTaskCounts();
+          await api.TasksRequest.getTasks();
+          await NotificationCoordinator.checkAndNotifyOfferedGrades(
+            hintedSuggestedMarkCount: taskCounts?.numberOfSuggestedMark,
+          );
+          await WidgetDataService.updateAllWidgets(
+            calendarEntries: calendarEntries,
+            periods: periodEntries,
+            markbook: markbookEntries,
+          );
         }
       });
     }
@@ -2936,6 +3066,70 @@ class _CalendarPageWidgetState extends State<CalendarPageWidget> {
           homePage: homePage,
           isLoading: homePage.isLoadingCalendar,
         ),
+        if (!storage.DataCache.getHasNetwork() ||
+            storage.DataCache.isDataSavingActiveNow() ||
+            homePage.isCalendarOffline)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 2, 14, 2),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(
+                color: (!storage.DataCache.getHasNetwork() || homePage.isCalendarOffline)
+                    ? AppColors.getTheme().errorRed.withValues(alpha: 0.12)
+                    : AppColors.getTheme().primary.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: (!storage.DataCache.getHasNetwork() || homePage.isCalendarOffline)
+                      ? AppColors.getTheme().errorRed.withValues(alpha: 0.28)
+                      : AppColors.getTheme().primary.withValues(alpha: 0.28),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    (!storage.DataCache.getHasNetwork() || homePage.isCalendarOffline)
+                        ? Icons.cloud_off_rounded
+                        : Icons.data_saver_on_rounded,
+                    size: 14,
+                    color: (!storage.DataCache.getHasNetwork() || homePage.isCalendarOffline)
+                        ? AppColors.getTheme().errorRed
+                        : AppColors.getTheme().primary,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      (!storage.DataCache.getHasNetwork() || homePage.isCalendarOffline)
+                          ? 'Offline mód • Helyi gyorsítótár'
+                          : 'Adatforgalom-kímélő mód aktív (Wi-Fi-n szinkronizál)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: AppColors.getTheme().textColor.withValues(alpha: 0.85),
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  InkWell(
+                    onTap: () => homePage.onCalendarRefresh(false, manual: true),
+                    borderRadius: BorderRadius.circular(8),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      child: Text(
+                        'Frissítés',
+                        style: TextStyle(
+                          color: AppColors.getTheme().primary,
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         Container(
           margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
           padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
@@ -2946,24 +3140,61 @@ class _CalendarPageWidgetState extends State<CalendarPageWidget> {
               color: AppColors.getTheme().textColor.withValues(alpha: 0.08),
             ),
           ),
-          child: TabBar(
-            tabs: widget.calendarTabs,
-            isScrollable: true,
-            tabAlignment: TabAlignment.center,
-            dividerColor: Colors.transparent,
-            controller: homePage.calendarTabController,
-            indicator: UnderlineTabIndicator(
-              borderSide: BorderSide(
-                width: 2.5,
-                color: AppColors.getTheme().onPrimaryContainer,
+          child: Row(
+            children: [
+              Expanded(
+                child: TabBar(
+                  tabs: widget.calendarTabs,
+                  isScrollable: true,
+                  tabAlignment: TabAlignment.center,
+                  dividerColor: Colors.transparent,
+                  controller: homePage.calendarTabController,
+                  indicator: UnderlineTabIndicator(
+                    borderSide: BorderSide(
+                      width: 2.5,
+                      color: AppColors.getTheme().onPrimaryContainer,
+                    ),
+                    insets: const EdgeInsets.symmetric(horizontal: 4),
+                  ),
+                  indicatorSize: TabBarIndicatorSize.label,
+                  labelColor: AppColors.getTheme().onPrimaryContainer,
+                  unselectedLabelColor: AppColors.getTheme().textColor.withValues(alpha: 0.5),
+                  labelStyle: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                  unselectedLabelStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
+                ),
               ),
-              insets: const EdgeInsets.symmetric(horizontal: 4),
-            ),
-            indicatorSize: TabBarIndicatorSize.label,
-            labelColor: AppColors.getTheme().onPrimaryContainer,
-            unselectedLabelColor: AppColors.getTheme().textColor.withValues(alpha: 0.5),
-            labelStyle: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-            unselectedLabelStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
+              Tooltip(
+                message: 'Saját óra / esemény hozzáadása',
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 4),
+                  child: Material(
+                    color: AppColors.getTheme().primary.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(10),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: () async {
+                        AppHaptics.lightImpact();
+                        final changed = await showCustomEventEditorSheet(
+                          context,
+                          currentWeekOffset: homePage.currentWeekOffset,
+                        );
+                        if (changed == true) {
+                          await homePage.reloadCustomScheduleAndWidgets();
+                        }
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                        child: Icon(
+                          Icons.add_rounded,
+                          size: 19,
+                          color: AppColors.getTheme().primary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
         Expanded(
@@ -3453,27 +3684,59 @@ class MailsPageWidget extends StatelessWidget{
                             child: Column(
                                 mainAxisAlignment: MainAxisAlignment.start,
                                 mainAxisSize: MainAxisSize.max,
-                                children: homePage.mailList.isNotEmpty ? homePage.mailList : <Widget>[
-                                  Center(
-                                    child: SizedBox(
-                                      height: MediaQuery.of(context).size.width < MediaQuery.of(context).size.height ? MediaQuery.of(context).size.width * 0.10 : MediaQuery.of(context).size.height * 0.10,
-                                      width: MediaQuery.of(context).size.width < MediaQuery.of(context).size.height ? MediaQuery.of(context).size.width * 0.10 : MediaQuery.of(context).size.height * 0.10,
-                                      child: CircularProgressIndicator(
-                                        color: AppColors.getTheme().textColor,
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(height: 20),
-                                  Text(
-                                    api.Generic.randomLoadingComment(storage.DataCache.getNeedFamilyFriendlyComments()!),
-                                    textAlign: TextAlign.center,
-                                    style: TextStyle(
-                                        color: AppColors.getTheme().textColor.withValues(alpha: .2),
-                                        fontWeight: FontWeight.w300,
-                                        fontSize: 10
-                                    ),
-                                  )
-                                ]
+                                children: homePage.mailList.isNotEmpty
+                                    ? homePage.mailList
+                                    : (homePage.isLoadingMails
+                                        ? <Widget>[
+                                            Center(
+                                              child: SizedBox(
+                                                height: MediaQuery.of(context).size.width < MediaQuery.of(context).size.height ? MediaQuery.of(context).size.width * 0.10 : MediaQuery.of(context).size.height * 0.10,
+                                                width: MediaQuery.of(context).size.width < MediaQuery.of(context).size.height ? MediaQuery.of(context).size.width * 0.10 : MediaQuery.of(context).size.height * 0.10,
+                                                child: CircularProgressIndicator(
+                                                  color: AppColors.getTheme().textColor,
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(height: 20),
+                                            Text(
+                                              api.Generic.randomLoadingComment(storage.DataCache.getNeedFamilyFriendlyComments()!),
+                                              textAlign: TextAlign.center,
+                                              style: TextStyle(
+                                                  color: AppColors.getTheme().textColor.withValues(alpha: .2),
+                                                  fontWeight: FontWeight.w300,
+                                                  fontSize: 10
+                                              ),
+                                            )
+                                          ]
+                                        : <Widget>[
+                                            const SizedBox(height: 28),
+                                            Center(
+                                              child: EmojiRichText(
+                                                text: AppStrings.getLanguagePack().messagePage_Empty,
+                                                defaultStyle: TextStyle(
+                                                  color: AppColors.getTheme().onPrimaryContainer,
+                                                  fontWeight: FontWeight.w900,
+                                                  fontSize: 22.0,
+                                                ),
+                                                emojiStyle: TextStyle(
+                                                  color: AppColors.getTheme().onPrimaryContainer,
+                                                  fontSize: 22.0,
+                                                  fontFamily: "Noto Color Emoji",
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(height: 16),
+                                            ElevatedButton.icon(
+                                              onPressed: onRefresh,
+                                              icon: const Icon(Icons.refresh_rounded, size: 18),
+                                              label: const Text("Frissítés"),
+                                              style: ElevatedButton.styleFrom(
+                                                backgroundColor: AppColors.getTheme().primary,
+                                                foregroundColor: Colors.white,
+                                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                                              ),
+                                            ),
+                                          ])
                             ),
                           ),
                         )

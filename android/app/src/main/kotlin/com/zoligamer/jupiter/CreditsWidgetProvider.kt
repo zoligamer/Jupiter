@@ -15,28 +15,35 @@ class CreditsWidgetProvider : HomeWidgetProvider() {
         appWidgetIds: IntArray,
         widgetData: SharedPreferences
     ) {
-        appWidgetIds.forEach { widgetId ->
-            val views = RemoteViews(context.packageName, R.layout.widget_credits).apply {
-                val earned = widgetData.getInt("credits_earned", 0)
-                val total = widgetData.getInt("credits_total", 0)
-                val mainText = widgetData.getString("credits_main", if (total > 0) "$earned / $total kredit" else "$earned kredit")
-                val percent = widgetData.getString("credits_percent", "$earned felvéve")
-                val avg = widgetData.getString("credits_average", "Átlag: --")
-                val scholarship = widgetData.getString("credits_scholarship", "Ösztöndíj: --")
+        updateWidgets(context, appWidgetManager, appWidgetIds, widgetData)
+    }
 
-                setTextViewText(R.id.widget_credits_main, mainText)
-                setTextViewText(R.id.widget_credits_percent, percent)
-                setTextViewText(R.id.widget_credits_average, avg)
-                setTextViewText(R.id.widget_credits_scholarship, scholarship)
+    companion object {
+        fun updateWidgets(
+            context: Context,
+            appWidgetManager: AppWidgetManager,
+            appWidgetIds: IntArray,
+            widgetData: SharedPreferences
+        ) {
+            val evaluated = WidgetLocalEvaluator.evaluate(context, widgetData)
 
-                val pendingIntent = HomeWidgetLaunchIntent.getActivity(
-                    context,
-                    MainActivity::class.java,
-                    Uri.parse("jupiter://open?tab=markbook")
-                )
-                setOnClickPendingIntent(R.id.widget_root, pendingIntent)
+            appWidgetIds.forEach { widgetId ->
+                val views = RemoteViews(context.packageName, R.layout.widget_credits).apply {
+                    setTextViewText(R.id.widget_credits_main, evaluated.creditsMain)
+                    setTextViewText(R.id.widget_credits_percent, evaluated.creditsPercent)
+                    setTextViewText(R.id.widget_credits_semester, evaluated.creditsSemester)
+                    setTextViewText(R.id.widget_credits_average, evaluated.creditsAverage)
+                    setTextViewText(R.id.widget_credits_scholarship, evaluated.creditsScholarship)
+
+                    val pendingIntent = HomeWidgetLaunchIntent.getActivity(
+                        context,
+                        MainActivity::class.java,
+                        Uri.parse("jupiter://open?tab=markbook")
+                    )
+                    setOnClickPendingIntent(R.id.widget_root, pendingIntent)
+                }
+                appWidgetManager.updateAppWidget(widgetId, views)
             }
-            appWidgetManager.updateAppWidget(widgetId, views)
         }
     }
 }

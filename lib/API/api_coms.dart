@@ -69,16 +69,23 @@ const debug = _DebugLogger();
     static const String QUESTIONNAIRES_URL = "/api/Questionnaires/GetQuestionnaires";
     static const String QUESTIONNAIRES_FINISHED_URL = "/api/Questionnaires/GetFinishedQuestionnaires";
     static const String QUESTIONNAIRES_UNIPOLL_URL = "/api/Questionnaires/GetUnipollURLWithTokenForFill";
+    static const String OFFERED_GRADES_LIST_URL = "/api/OfferedGrades/GetOfferedGrades";
+    static const String OFFERED_GRADE_DETAILS_URL = "/api/OfferedGrades/GetOfferedGradeDetails";
+    static const String OFFERED_GRADE_ACTION_URL = "/api/OfferedGrades/AcceptOrRejectOfferedGrade";
     static const String PACK_URL_PREFIX = 'https://raw.githubusercontent.com/zoligamer/Jupiter/';
     /// Packs feed the UI directly, so only this repository is trusted.
     static bool isTrustedPackUrl(String url) => url.startsWith(PACK_URL_PREFIX);
   }
   
   class _APIRequest{
+    static const Duration _defaultHttpTimeout = Duration(seconds: 18);
+    static const Duration _authHttpTimeout = Duration(seconds: 15);
+    static Completer<void>? _refreshCompleter;
+
     // POST-REQUEST for old API and modern login
     static Future<String> postRequest(Uri url, String requestBody,{String? bearerToken}) async{
       HttpOverrides.global = NeptunCerts.getCerts();
-  
+
       final client = http.Client();
       final request = http.Request('POST', url);
 
@@ -88,33 +95,24 @@ const debug = _DebugLogger();
       }
       request.body = requestBody;
 
-      String response;
-      try{
-        response = await client.send(request).then((response) {
-          // Read and return the response
-          return response.stream.bytesToString();
-        });
-
-        String responseString = response.toString().trim();
-        if (responseString.startsWith('<!DOCTYPE html') || responseString.startsWith('<html')){
-          client.close();
+      try {
+        final streamedResponse = await client.send(request).timeout(_defaultHttpTimeout);
+        final response = await streamedResponse.stream.bytesToString().timeout(_defaultHttpTimeout);
+        final String responseString = response.trim();
+        if (responseString.startsWith('<!DOCTYPE html') || responseString.startsWith('<html')) {
           return '{"ErrorMessage": "Hibás URL vagy a Neptun szervere weboldalt küldött válaszként"}';
         }
-            }
-      catch(error){
+        return response;
+      } catch (error) {
+        return conv.jsonEncode({"ErrorMessage": "Hálózati hiba vagy időtúllépés történt a kérés során."});
+      } finally {
         client.close();
-        return conv.jsonEncode({"ErrorMessage": "Hálózati hiba történt a kérés során."});
       }
-
-      // Close the client when done
-      client.close();
-  
-      return response;
     }
 
     static Future<http.Response> postRequestRaw(Uri url, String requestBody,{String? bearerToken, String? cookie}) async {
       HttpOverrides.global = NeptunCerts.getCerts();
-  
+
       final client = http.Client();
       final request = http.Request('POST', url);
 
@@ -128,13 +126,11 @@ const debug = _DebugLogger();
       request.body = requestBody;
 
       try {
-        final streamedResponse = await client.send(request);
-        final response = await http.Response.fromStream(streamedResponse);
-        client.close();
+        final streamedResponse = await client.send(request).timeout(_authHttpTimeout);
+        final response = await http.Response.fromStream(streamedResponse).timeout(_authHttpTimeout);
         return response;
-      } catch (e) {
+      } finally {
         client.close();
-        rethrow;
       }
     }
 
@@ -238,31 +234,34 @@ const debug = _DebugLogger();
     /// Token refresh, then a password re-login (stops after 3 failures in a row).
     /// Serialized: concurrent callers wait for the running attempt.
     static Future<void> reauthenticate() async {
-      if (_isRefreshingToken) {
-        // Ha egy másik fül már frissíti a tokent, várunk rá!
-        debug.log("Egy másik fül már frissít, várakozás...");
-        while (_isRefreshingToken) {
-          await Future.delayed(const Duration(milliseconds: 100));
+      final existingCompleter = _refreshCompleter;
+      if (_isRefreshingToken && existingCompleter != null) {
+        debug.log("Egy másik fül már frissít, várakozás (max 20 mp)...");
+        try {
+          await existingCompleter.future.timeout(const Duration(seconds: 20));
+        } catch (_) {
+          debug.log("Token frissítésre várakozás időtúllépés miatt megszakadt.");
         }
         return;
       }
+      final completer = Completer<void>();
+      _refreshCompleter = completer;
       _isRefreshingToken = true; // Bezárjuk a lakatot
       final sessionGen = APISession.generation;
       try {
         debug.log("Token lejárt! Automatikus újra-bejelentkezés indítása...");
         bool refreshSuccess = false;
         if (storage.DataCache.getIsModernApi()) {
-          refreshSuccess = await tryTokenRefresh();
+          refreshSuccess = await tryTokenRefresh().timeout(const Duration(seconds: 18), onTimeout: () => false);
         }
         if (!refreshSuccess && _reloginFailures < 3 && APISession.isCurrent(sessionGen)) {
           final username = storage.DataCache.getUsername();
           final password = storage.DataCache.getPassword();
           final baseUrl = storage.DataCache.getInstituteUrl();
           if (username != null && password != null && baseUrl != null) {
-            final result = await InstitutesRequest.validateLoginCredentialsUrl(baseUrl, username, password);
+            final result = await InstitutesRequest.validateLoginCredentialsUrl(baseUrl, username, password)
+                .timeout(const Duration(seconds: 18), onTimeout: () => -1);
             if (result == 0) {
-              // Hibás hitelesítési adatok: azonnal leállítjuk az újrapróbálkozást és töröljük a mentett jelszót,
-              // megakadályozva a Neptun-fiók tiltását / zárolását!
               debug.log("Érvénytelen jelszó vagy hitelesítési hiba a háttérben! Jelszó törlése és relog leállítása...");
               await storage.DataCache.setPassword(null);
               await storage.DataCache.setHasLogin(0);
@@ -276,6 +275,12 @@ const debug = _DebugLogger();
         }
       } finally {
         _isRefreshingToken = false; // Kinyitjuk a lakatot
+        if (!completer.isCompleted) {
+          completer.complete();
+        }
+        if (identical(_refreshCompleter, completer)) {
+          _refreshCompleter = null;
+        }
       }
     }
 
@@ -333,16 +338,20 @@ const debug = _DebugLogger();
       return token;
     }
 
-    static Future<String> getRequest(Uri url, {required String bearerToken, bool isRetry = false}) async {
+    static Future<String> getRequest(Uri url, {required String bearerToken, bool isRetry = false, int transientRetry = 0}) async {
       final sessionGen = APISession.generation;
       HttpOverrides.global = NeptunCerts.getCerts();
+      _initCookieJar();
       if (bearerToken.isEmpty && storage.DataCache.getIsModernApi()) {
         bearerToken = await getSafeAccessToken();
       }
       final client = http.Client();
       final request = http.Request('GET', url);
-      request.headers['Authorization'] = 'Bearer $bearerToken';
+      if (bearerToken.isNotEmpty) {
+        request.headers['Authorization'] = 'Bearer $bearerToken';
+      }
       request.headers['Content-Type'] = 'application/json';
+      request.headers['Accept'] = 'application/json, text/plain, */*';
       final username = storage.DataCache.getUsername();
       final cookieHeader = _buildCookieHeader(username);
       if (cookieHeader.isNotEmpty) {
@@ -350,32 +359,111 @@ const debug = _DebugLogger();
       }
 
       try {
-        final streamedResponse = await client.send(request);
-        final response = await http.Response.fromStream(streamedResponse);
-        client.close();
+        final streamedResponse = await client.send(request).timeout(_defaultHttpTimeout);
+        final response = await http.Response.fromStream(streamedResponse).timeout(_defaultHttpTimeout);
         if (username != null && username.isNotEmpty) {
           _extractAndSaveCookiesAndTokens(response, username, sessionGen);
         }
 
         // Ha a token lejárt:
         if ((response.statusCode == 401 || response.body.contains('"statusCode": 401') || response.body.contains('Authorization has been denied')) && !isRetry) {
-
-          // --- ÚJ VERSENYHELYZET GÁTLÓ LOGIKA ---
           await reauthenticate();
-          // ----------------------------------------
-
-          // Mindenki megkapja az új tokent, és újra próbálkozik
           if (!APISession.isCurrent(sessionGen)) return response.body;
           final newToken = storage.DataCache.getAccessToken();
           if (newToken == null || newToken.isEmpty) return response.body;
-          return await getRequest(url, bearerToken: newToken, isRetry: true);
+          return await getRequest(url, bearerToken: newToken, isRetry: true, transientRetry: transientRetry);
+        }
+
+        // Átmeneti 5xx szerverhiba esetén 1 gyors újrapróbálkozás
+        if (response.statusCode >= 500 && response.statusCode <= 504 && transientRetry < 1) {
+          await Future.delayed(const Duration(milliseconds: 500));
+          if (!APISession.isCurrent(sessionGen)) return response.body;
+          return await getRequest(url, bearerToken: bearerToken, isRetry: isRetry, transientRetry: transientRetry + 1);
+        }
+
+        final trimmed = response.body.trim();
+        if (trimmed.startsWith('<!DOCTYPE html') || trimmed.startsWith('<html')) {
+          return conv.jsonEncode({"ErrorMessage": "A Neptun szerver HTTP ${response.statusCode} hibalappal válaszolt."});
         }
 
         return response.body;
       } catch (e) {
-        client.close();
+        if ((e is TimeoutException || e is SocketException) && transientRetry < 1 && APISession.isCurrent(sessionGen)) {
+          await Future.delayed(const Duration(milliseconds: 450));
+          return await getRequest(url, bearerToken: bearerToken, isRetry: isRetry, transientRetry: transientRetry + 1);
+        }
         return conv.jsonEncode({"ErrorMessage": e.toString()});
+      } finally {
+        client.close();
       }
+    }
+
+    /// Lapozható Modern Neptun végpontok teljes (limit nélküli) beolvasása.
+    static Future<({List<Map<String, dynamic>> items, bool succeeded})> fetchAllPagedData(
+      String baseUrlWithQuery, {
+      required String bearerToken,
+      String pageParamPrefix = 'sortAndPage',
+      int pageSize = 50,
+      String Function(Map<String, dynamic>)? itemKeyBuilder,
+    }) async {
+      final collected = <Map<String, dynamic>>[];
+      final seenKeys = <String>{};
+      bool anySuccess = false;
+      int firstRow = 0;
+
+      while (true) {
+        final sep = baseUrlWithQuery.contains('?') ? '&' : '?';
+        final lastRow = firstRow + pageSize;
+        final pagedUrl = '$baseUrlWithQuery$sep$pageParamPrefix.firstRow=$firstRow&$pageParamPrefix.lastRow=$lastRow';
+        try {
+          final rawRes = await getRequest(Uri.parse(pagedUrl), bearerToken: bearerToken);
+          final decoded = conv.jsonDecode(rawRes);
+          if (decoded is! Map || !decoded.containsKey('data') || decoded['data'] is! List) {
+            break;
+          }
+          anySuccess = true;
+          final pageList = (decoded['data'] as List).whereType<Map>().toList();
+          int newlyAdded = 0;
+
+          for (final rawItem in pageList) {
+            final item = Map<String, dynamic>.from(rawItem);
+            String dedupeKey = '';
+            if (itemKeyBuilder != null) {
+              dedupeKey = itemKeyBuilder(item);
+            } else {
+              dedupeKey = (item['id'] ??
+                      item['subjectId'] ??
+                      item['indexLineId'] ??
+                      item['courseId'] ??
+                      item['subjectCode'] ??
+                      item['code'] ??
+                      '')
+                  .toString()
+                  .trim();
+            }
+            if (dedupeKey.isNotEmpty) {
+              if (seenKeys.add(dedupeKey)) {
+                collected.add(item);
+                newlyAdded++;
+              }
+            } else {
+              collected.add(item);
+              newlyAdded++;
+            }
+          }
+
+          // Neptun (firstRow..lastRow) inclusive tartománynál pageSize + 1 elemet küld ha van következő oldal.
+          if (pageList.length <= pageSize || newlyAdded == 0) {
+            break;
+          }
+          firstRow += pageSize;
+        } catch (e) {
+          debug.log('fetchAllPagedData error at firstRow=$firstRow: $e');
+          break;
+        }
+      }
+
+      return (items: collected, succeeded: anySuccess);
     }
 
     static Future<String> postRequestWithRetry(Uri url, String requestBody, {bool isRetry = false}) async {
@@ -383,7 +471,10 @@ const debug = _DebugLogger();
       HttpOverrides.global = NeptunCerts.getCerts();
       final client = http.Client();
       final request = http.Request('POST', url);
-      final bearerToken = storage.DataCache.getAccessToken() ?? '';
+      String bearerToken = storage.DataCache.getAccessToken() ?? '';
+      if (bearerToken.isEmpty && storage.DataCache.getIsModernApi()) {
+        bearerToken = await getSafeAccessToken();
+      }
       if (bearerToken.isNotEmpty) {
         request.headers['Authorization'] = 'Bearer $bearerToken';
       }
@@ -397,9 +488,8 @@ const debug = _DebugLogger();
       request.body = requestBody;
 
       try {
-        final streamedResponse = await client.send(request);
-        final response = await http.Response.fromStream(streamedResponse);
-        client.close();
+        final streamedResponse = await client.send(request).timeout(_defaultHttpTimeout);
+        final response = await http.Response.fromStream(streamedResponse).timeout(_defaultHttpTimeout);
         if (username != null && username.isNotEmpty) {
           _extractAndSaveCookiesAndTokens(response, username, sessionGen);
         }
@@ -412,8 +502,9 @@ const debug = _DebugLogger();
 
         return response.body;
       } catch (e) {
-        client.close();
         return conv.jsonEncode({"ErrorMessage": e.toString()});
+      } finally {
+        client.close();
       }
     }
 
@@ -422,17 +513,28 @@ const debug = _DebugLogger();
       HttpOverrides.global = NeptunCerts.getCerts();
       final client = http.Client();
       final request = http.Request('POST', url);
-      final bearerToken = storage.DataCache.getAccessToken() ?? '';
+      String bearerToken = storage.DataCache.getAccessToken() ?? '';
+      if (bearerToken.isEmpty && storage.DataCache.getIsModernApi()) {
+        bearerToken = await getSafeAccessToken();
+      }
       if (bearerToken.isNotEmpty) {
         request.headers['Authorization'] = 'Bearer $bearerToken';
       }
       request.headers['Content-Type'] = 'application/json';
+      request.headers['Accept'] = 'application/json, text/plain, */*';
+      final username = storage.DataCache.getUsername();
+      final cookieHeader = _buildCookieHeader(username);
+      if (cookieHeader.isNotEmpty) {
+        request.headers['Cookie'] = cookieHeader;
+      }
       request.body = requestBody;
 
       try {
-        final streamedResponse = await client.send(request);
-        final response = await http.Response.fromStream(streamedResponse);
-        client.close();
+        final streamedResponse = await client.send(request).timeout(_defaultHttpTimeout);
+        final response = await http.Response.fromStream(streamedResponse).timeout(_defaultHttpTimeout);
+        if (username != null && username.isNotEmpty) {
+          _extractAndSaveCookiesAndTokens(response, username, sessionGen);
+        }
 
         if ((response.statusCode == 401 || response.body.contains('"statusCode": 401') || response.body.contains('Authorization has been denied')) && !isRetry) {
           await reauthenticate();
@@ -441,9 +543,8 @@ const debug = _DebugLogger();
         }
 
         return response;
-      } catch (e) {
+      } finally {
         client.close();
-        rethrow;
       }
     }
 
@@ -1341,18 +1442,15 @@ class CalendarRequest {
       return {"room": "Nem támogatott (Régi API)", "teacher": "Nem támogatott", "type": "", "code": ""};
     }
 
-    final cachedRoom = await storage.getString('room_$classInstanceId');
-    final cachedTeacher = await storage.getString('teacher_$classInstanceId');
-    final cachedType = await storage.getString('type_$classInstanceId');
-    final cachedCode = await storage.getString('code_$classInstanceId');
+    final cached = await storage.DataCache.getCachedCourseDetails(classInstanceId);
 
     if (!(storage.DataCache.getHasNetwork())) {
-      if (cachedRoom != null) {
+      if (cached != null) {
         return {
-          "room": cachedRoom,
-          "teacher": cachedTeacher ?? "Nincs tanár",
-          "type": cachedType ?? "",
-          "code": cachedCode ?? "",
+          "room": cached['room'] ?? "Nincs terem",
+          "teacher": cached['teacher'] ?? "Nincs tanár",
+          "type": cached['type'] ?? "",
+          "code": cached['code'] ?? "",
         };
       }
       return {"room": "Nincs internet", "teacher": "Offline mód", "type": "", "code": ""};
@@ -1373,23 +1471,21 @@ class CalendarRequest {
         final type = d['courseTypeName']?.toString() ?? d['courseType']?.toString() ?? d['typeName']?.toString() ?? d['type']?.toString() ?? "";
         final code = d['subjectCode']?.toString() ?? d['courseCode']?.toString() ?? "";
 
-        await storage.saveString('room_$classInstanceId', r);
-        await storage.saveString('teacher_$classInstanceId', t);
-        if (type.isNotEmpty) await storage.saveString('type_$classInstanceId', type);
-        if (code.isNotEmpty) await storage.saveString('code_$classInstanceId', code);
+        final details = {"room": r, "teacher": t, "type": type, "code": code};
+        await storage.DataCache.setCachedCourseDetails(classInstanceId, details);
 
-        return {"room": r, "teacher": t, "type": type, "code": code};
+        return details;
       }
     } catch (e) {
       debug.log("Hiba az óra részleteinek lekérésekor: $e");
     }
 
-    if (cachedRoom != null) {
+    if (cached != null) {
       return {
-        "room": cachedRoom,
-        "teacher": cachedTeacher ?? "Nincs tanár",
-        "type": cachedType ?? "",
-        "code": cachedCode ?? "",
+        "room": cached['room'] ?? "Nincs terem",
+        "teacher": cached['teacher'] ?? "Nincs tanár",
+        "type": cached['type'] ?? "",
+        "code": cached['code'] ?? "",
       };
     }
 
@@ -1399,21 +1495,23 @@ class CalendarRequest {
 
   //missing details definition. pulls class location and uh... idk just fills the class
   static Future<void> fillMissingDetails(List<CalendarEntry> entries, Function onUpdate) async {
-    bool hasNetwork = storage.DataCache.getHasNetwork();
+    bool allowAutoNet = storage.DataCache.isAutoNetworkAllowed();
     String? token;
     String baseUrl = '';
 
-    if (hasNetwork) {
+    if (allowAutoNet) {
       token = storage.DataCache.getAccessToken();
       baseUrl = storage.DataCache.getInstituteUrl() ?? '';
     }
 
     bool didUpdateUI = false;
-    // Régi: for (var entry in entries) {
     for (var entry in entries.toList()) {
+      if (entry.taskId != null && entry.taskId!.startsWith('custom_')) {
+        continue;
+      }
       if (entry.isTask && entry.taskId != null && entry.taskId!.isNotEmpty) {
-        final cachedSubject = await storage.getString('task_sub_${entry.taskId}');
-
+        final cachedTask = await storage.DataCache.getCachedCourseDetails('task_${entry.taskId}');
+        final cachedSubject = cachedTask?['room'] ?? await storage.getString('task_sub_${entry.taskId}');
 
         if (cachedSubject != null && cachedSubject.isNotEmpty) {
           if (entry.location != cachedSubject) {
@@ -1423,36 +1521,39 @@ class CalendarRequest {
           continue;
         }
 
-        if (hasNetwork && token != null) {
+        if (allowAutoNet && token != null) {
           try {
             final url = Uri.parse("$baseUrl/api/Tasks/GetTaskDetail?midtermTaskId=${entry.taskId}");
             final responseRaw = await _APIRequest.getRequest(url, bearerToken: token);
             final decoded = conv.json.decode(responseRaw);
 
             if (decoded['data'] != null) {
-              final subject = decoded['data']['subjectName'] ?? "Ismeretlen tárgy";
-              final type = decoded['data']['midtermTaskType'] ?? "Feladat";
-              final result = decoded['data']['midtermResult'] ?? "Nincs eredmény";
+              final subject = (decoded['data']['subjectName'] ?? "Ismeretlen tárgy").toString();
+              final type = (decoded['data']['midtermTaskType'] ?? "Feladat").toString();
+              final result = (decoded['data']['midtermResult'] ?? "Nincs eredmény").toString();
 
               entry.location = subject;
               didUpdateUI = true;
 
-
-              await storage.saveString('task_sub_${entry.taskId}', subject);
-              await storage.saveString('task_type_${entry.taskId}', type);
-              await storage.saveString('task_res_${entry.taskId}', result);
+              await storage.DataCache.setCachedCourseDetails('task_${entry.taskId}', {
+                'room': subject,
+                'teacher': '',
+                'type': type,
+                'code': result,
+              });
 
               onUpdate();
             }
-          } catch(e) {}
+          } catch (_) {}
           await Future.delayed(const Duration(milliseconds: 75));
         }
         continue;
       }
       if (entry.classInstanceId == null || entry.classInstanceId!.isEmpty) continue;
 
-      final cachedRoom = await storage.getString('room_${entry.classInstanceId}');
-      final cachedTeacher = await storage.getString('teacher_${entry.classInstanceId}');
+      final cached = await storage.DataCache.getCachedCourseDetails(entry.classInstanceId!);
+      final cachedRoom = cached?['room'];
+      final cachedTeacher = cached?['teacher'];
 
       if (cachedRoom != null && cachedRoom.isNotEmpty && cachedRoom != "Nincs terem") {
         if (entry.location != cachedRoom || entry.teacher != cachedTeacher) {
@@ -1463,7 +1564,7 @@ class CalendarRequest {
         continue;
       }
 
-      if (hasNetwork && token != null) {
+      if (allowAutoNet && token != null) {
         try {
           final url = Uri.parse("$baseUrl/api/Calendar/GetCourseDetails?classInstanceId=${entry.classInstanceId}&webexMeetingId=null");
           final responseRaw = await _APIRequest.getRequest(url, bearerToken: token);
@@ -1472,18 +1573,24 @@ class CalendarRequest {
           if (decoded['data'] != null) {
             final r = decoded['data']['room'];
             final finalRoom = (r == null || r.toString().trim().isEmpty) ? "Nincs terem" : r.toString();
-            final t = decoded['data']['courseTutor'] ?? "Nincs tanár";
+            final t = decoded['data']['courseTutor']?.toString() ?? "Nincs tanár";
+            final tp = decoded['data']['courseTypeName']?.toString() ?? '';
+            final cd = decoded['data']['subjectCode']?.toString() ?? '';
 
             entry.location = finalRoom;
             entry.teacher = t;
             didUpdateUI = true;
 
-            await storage.saveString('room_${entry.classInstanceId}', finalRoom);
-            await storage.saveString('teacher_${entry.classInstanceId}', t);
+            await storage.DataCache.setCachedCourseDetails(entry.classInstanceId!, {
+              'room': finalRoom,
+              'teacher': t,
+              'type': tp,
+              'code': cd,
+            });
 
             onUpdate();
           }
-        } catch(e) {}
+        } catch (_) {}
 
         await Future.delayed(const Duration(milliseconds: 300));
       }
@@ -1564,33 +1671,37 @@ class MarkbookRequest{
 
         // 2. Felvett tárgyak és kurzusok lekérése
         dynamic rawData;
+        bool anyApiSuccess = false;
 
-        // A) Próbálkozás a TakenSubjects végponttal a meghatározott félévre
+        // A) Próbálkozás a TakenSubjects végponttal a meghatározott félévre (teljes lapozással, limit nélkül)
         if (effectiveTermGuid.isNotEmpty) {
-          final subjectsUrlStr = "$baseUrl/api/TakenSubjects?request.termId=$effectiveTermGuid&sortAndPage.firstRow=0&sortAndPage.lastRow=100&sortAndPage.subjectName=asc";
-          try {
-            final subjectsUrl = Uri.parse(subjectsUrlStr);
-            final subjectsResponse = await _APIRequest.getRequest(subjectsUrl, bearerToken: token ?? "");
-            final subjectsDecoded = conv.json.decode(subjectsResponse);
-            if (subjectsDecoded['data'] != null && subjectsDecoded['data'] is List && (subjectsDecoded['data'] as List).isNotEmpty) {
-              rawData = subjectsDecoded['data'];
-            }
-          } catch (_) {}
+          final subjectsUrlBase = "$baseUrl/api/TakenSubjects?request.termId=$effectiveTermGuid&sortAndPage.subjectName=asc";
+          final paged = await _APIRequest.fetchAllPagedData(
+            subjectsUrlBase,
+            bearerToken: token ?? "",
+            pageSize: 50,
+            itemKeyBuilder: (m) => '${m['indexLineId'] ?? ''}|${m['subjectCode'] ?? ''}',
+          );
+          if (paged.succeeded) anyApiSuccess = true;
+          if (paged.items.isNotEmpty) rawData = paged.items;
         }
 
         // B) Ha a TakenSubjects üres vagy nincs találat, végigpróbáljuk az összes többi félévet
         if (rawData == null || (rawData is List && rawData.isEmpty)) {
           for (var t in terms) {
             if (t.id == effectiveTermGuid) continue;
-            try {
-              final altUrl = Uri.parse("$baseUrl/api/TakenSubjects?request.termId=${t.id}&sortAndPage.firstRow=0&sortAndPage.lastRow=100&sortAndPage.subjectName=asc");
-              final altRes = await _APIRequest.getRequest(altUrl, bearerToken: token ?? "");
-              final altDecoded = conv.json.decode(altRes);
-              if (altDecoded['data'] != null && altDecoded['data'] is List && (altDecoded['data'] as List).isNotEmpty) {
-                rawData = altDecoded['data'];
-                break;
-              }
-            } catch (_) {}
+            final altBase = "$baseUrl/api/TakenSubjects?request.termId=${t.id}&sortAndPage.subjectName=asc";
+            final paged = await _APIRequest.fetchAllPagedData(
+              altBase,
+              bearerToken: token ?? "",
+              pageSize: 50,
+              itemKeyBuilder: (m) => '${m['indexLineId'] ?? ''}|${m['subjectCode'] ?? ''}',
+            );
+            if (paged.succeeded) anyApiSuccess = true;
+            if (paged.items.isNotEmpty) {
+              rawData = paged.items;
+              break;
+            }
           }
         }
 
@@ -1601,6 +1712,9 @@ class MarkbookRequest{
             final regUrl = Uri.parse("$baseUrl/api/RegisteredCourses/GetRegisteredCourses$termParams");
             final regResponse = await _APIRequest.getRequest(regUrl, bearerToken: token ?? "");
             final regDecoded = conv.json.decode(regResponse);
+            if (regDecoded is Map && regDecoded.containsKey('data')) {
+              anyApiSuccess = true;
+            }
             if (regDecoded['data'] != null && regDecoded['data'] is List && (regDecoded['data'] as List).isNotEmpty) {
               rawData = regDecoded['data'];
             }
@@ -1618,6 +1732,9 @@ class MarkbookRequest{
               final advUrl = Uri.parse("$baseUrl/api/Advancement/GetStudentTakenSubjectsByTerm?termId=$tId");
               final advRes = await _APIRequest.getRequest(advUrl, bearerToken: token ?? "");
               final advDecoded = conv.json.decode(advRes);
+              if (advDecoded is Map && advDecoded.containsKey('data')) {
+                anyApiSuccess = true;
+              }
               if (advDecoded['data'] != null && advDecoded['data'] is List && (advDecoded['data'] as List).isNotEmpty) {
                 rawData = advDecoded['data'];
                 break;
@@ -1633,10 +1750,17 @@ class MarkbookRequest{
             final fbUrl = Uri.parse("$baseUrl/api/TakenSubjects/GetTakenSubjects$termParam");
             final fbRes = await _APIRequest.getRequest(fbUrl, bearerToken: token ?? "");
             final fbDecoded = conv.json.decode(fbRes);
+            if (fbDecoded is Map && fbDecoded.containsKey('data')) {
+              anyApiSuccess = true;
+            }
             if (fbDecoded['data'] != null && fbDecoded['data'] is List && (fbDecoded['data'] as List).isNotEmpty) {
               rawData = fbDecoded['data'];
             }
           } catch (_) {}
+        }
+
+        if (!anyApiSuccess && rawData == null) {
+          return null;
         }
 
         Map<String, Subject> modernSubjectsMap = {};
@@ -1693,29 +1817,34 @@ class MarkbookRequest{
         return modernSubjectsMap.values.toList();
       } catch (e) {
         debug.log("Hiba a modern tárgyak lekérésekor: $e");
-        return [];
+        return null;
       }
     }
 
     // --- RÉGI API ÁG (Ahol még él a /MobileService.svc) ---
-    int oldTermId = int.tryParse(activeTermId ?? '0') ?? 0;
-    String responseJson = await _getMarkbookJSon(oldTermId);
-    List<dynamic> markbooklistRaw = [];
-    final decoded = conv.json.decode(responseJson);
-    if (decoded['MarkBookList'] == null) return null;
-    markbooklistRaw = decoded['MarkBookList'];
+    try {
+      int oldTermId = int.tryParse(activeTermId ?? '0') ?? 0;
+      String responseJson = await _getMarkbookJSon(oldTermId);
+      List<dynamic> markbooklistRaw = [];
+      final decoded = conv.json.decode(responseJson);
+      if (decoded['MarkBookList'] == null) return null;
+      markbooklistRaw = decoded['MarkBookList'];
 
-    if(responseJson.isEmpty || markbooklistRaw.isEmpty){ return null; }
+      if (responseJson.isEmpty || markbooklistRaw.isEmpty) { return null; }
 
-    List<Subject> subjects = [];
-    for (var markbook in markbooklistRaw){
-      final markbookMap = markbook as Map<String, dynamic>;
-      subjects.add(Subject(
-          markbookMap['Completed'], markbookMap['Credit'], markbookMap['SubjectName'],
-          markbookMap['ID'], parseTextToGrade(markbookMap['Values']), parseTextToFailstate(markbookMap['Signer'])
-      ));
+      List<Subject> subjects = [];
+      for (var markbook in markbooklistRaw){
+        final markbookMap = markbook as Map<String, dynamic>;
+        subjects.add(Subject(
+            markbookMap['Completed'], markbookMap['Credit'], markbookMap['SubjectName'],
+            markbookMap['ID'], parseTextToGrade(markbookMap['Values']), parseTextToFailstate(markbookMap['Signer'])
+        ));
+      }
+      return subjects;
+    } catch (e) {
+      debug.log("Hiba a régi tárgyak lekérésekor: $e");
+      return null;
     }
-    return subjects;
   }
 
   static Future<String> _getMarkbookJSon([int termId = 0]) async{
@@ -1789,6 +1918,7 @@ class MarkbookRequest{
         String baseUrl = storage.DataCache.getInstituteUrl() ?? '';
         final urlsToTry = [
           "$baseUrl/api/dashboard/creditprogress",
+          "$baseUrl/api/advancement/creditprogress",
           if (!baseUrl.contains('/ujhallgato')) "$baseUrl/ujhallgato/api/dashboard/creditprogress",
         ];
 
@@ -1814,6 +1944,15 @@ class MarkbookRequest{
       }
     }
     return cachedModel;
+  }
+
+  static CreditProgressModel? parseCreditProgressRaw(String? cachedJson) {
+    if (cachedJson == null || cachedJson.isEmpty) return null;
+    try {
+      final decoded = conv.json.decode(cachedJson);
+      return _parseCreditProgress(decoded);
+    } catch (_) {}
+    return null;
   }
 
   static CreditProgressModel? _parseCreditProgress(dynamic data) {
@@ -2069,21 +2208,26 @@ class CashinRequest{
         return modernCashins;
       } catch (e) {
         debug.log("Hiba a modern tranzakciók lekérésekor: $e");
-        return [];
+        return null;
       }
     }
 
-    final username = storage.DataCache.getUsername();
-    final password = storage.DataCache.getPassword();
-    final json = conv.jsonEncode({
-      "UserLogin": username,
-      "Password": password,
-      "TotalRowCount": -1
-    });
-    final url = Uri.parse(storage.DataCache.getInstituteUrl()! + URLs.GETCASHIN_URL);
+    try {
+      final username = storage.DataCache.getUsername();
+      final password = storage.DataCache.getPassword();
+      final json = conv.jsonEncode({
+        "UserLogin": username,
+        "Password": password,
+        "TotalRowCount": -1
+      });
+      final url = Uri.parse(storage.DataCache.getInstituteUrl()! + URLs.GETCASHIN_URL);
 
-    List<CashinEntry> entries = _jsonToCashinEntry(await _APIRequest.postRequest(url, json));
-    return entries;
+      List<CashinEntry> entries = _jsonToCashinEntry(await _APIRequest.postRequest(url, json));
+      return entries;
+    } catch (e) {
+      debug.log("Hiba a régi tranzakciók lekérésekor: $e");
+      return null;
+    }
   }
 
   static List<CashinEntry> _jsonToCashinEntry(String json){
@@ -2185,7 +2329,7 @@ class PeriodsRequest{
           effectiveTermGuid = terms.last.id;
         }
 
-        if (effectiveTermGuid.isEmpty) return [];
+        if (effectiveTermGuid.isEmpty) return null;
 
         // 3. Időszakok lekérése az adott félévhez
         String periodsUrlStr = "$baseUrl/api/Periods/GetPeriods?sortAndPage.firstRow=0&sortAndPage.lastRow=50&sortAndPage.fromDate=asc";
@@ -2205,58 +2349,65 @@ class PeriodsRequest{
           }
         }
 
+        if (periodsDecoded is! Map || !periodsDecoded.containsKey('data') || periodsDecoded['data'] is! List) {
+          return null;
+        }
+
         List<PeriodEntry> modernPeriods = [];
-        if (periodsDecoded['data'] != null && periodsDecoded['data'] is List) {
-          for (var item in periodsDecoded['data']) {
-            final fromStr = item['fromDate']?.toString();
-            final toStr = item['toDate']?.toString();
-            if (fromStr == null || toStr == null) continue;
+        for (var item in periodsDecoded['data']) {
+          final fromStr = item['fromDate']?.toString();
+          final toStr = item['toDate']?.toString();
+          if (fromStr == null || toStr == null) continue;
 
-            final fromEpoch = DateTime.tryParse(fromStr)?.millisecondsSinceEpoch ?? 0;
-            final toEpoch = DateTime.tryParse(toStr)?.millisecondsSinceEpoch ?? 0;
+          final fromEpoch = DateTime.tryParse(fromStr)?.millisecondsSinceEpoch ?? 0;
+          final toEpoch = DateTime.tryParse(toStr)?.millisecondsSinceEpoch ?? 0;
 
-            final pName = item['periodName']?.toString() ?? item['periodType']?.toString() ?? 'Ismeretlen időszak';
+          final pName = item['periodName']?.toString() ?? item['periodType']?.toString() ?? 'Ismeretlen időszak';
 
-            modernPeriods.add(PeriodEntry(
-                pName,
-                fromEpoch,
-                toEpoch,
-                1 // partOfSemester fake adat (nem használja igazán a UI)
-            ));
-          }
+          modernPeriods.add(PeriodEntry(
+              pName,
+              fromEpoch,
+              toEpoch,
+              1 // partOfSemester fake adat (nem használja igazán a UI)
+          ));
         }
         return modernPeriods;
 
       } catch (e) {
         debug.log("Hiba a modern időszakok lekérésekor: $e");
-        return [];
+        return null;
       }
     }
 
     // --- RÉGI API ÁG ---
-    List<Term> terms = [];
-    if (activeTermId != null && activeTermId.isNotEmpty) {
-      terms = [Term(activeTermId, storage.DataCache.getSelectedTermName() ?? '')];
-    } else {
-      terms = await TermsRequest.getTerms();
-    }
-    if(terms.isEmpty) return <PeriodEntry>[PeriodEntry('Hiba lépett fel!\nNincs term id.', DateTime.now().millisecondsSinceEpoch, DateTime.now().millisecondsSinceEpoch, 1)];
-
-    List<PeriodEntry> periods = <PeriodEntry>[];
-    int cntperiod = terms.length;
-    for(var term in terms){
-      final jsonresult = await _getPeriodJSon(term.intId);
-      final decoded = conv.json.decode(jsonresult);
-      if (decoded['PeriodList'] != null) {
-        final result = decoded['PeriodList'] as List<dynamic>;
-        for(var period in result){
-          final currPeriod = period as Map<String, dynamic>;
-          periods.add(PeriodEntry(currPeriod['PeriodTypeName'], int.parse(currPeriod['FromDate'].toString().replaceAll('/Date(', '').replaceAll(')/', '')), int.parse(currPeriod['ToDate'].toString().replaceAll('/Date(', '').replaceAll(')/', '')), cntperiod));
-        }
+    try {
+      List<Term> terms = [];
+      if (activeTermId != null && activeTermId.isNotEmpty) {
+        terms = [Term(activeTermId, storage.DataCache.getSelectedTermName() ?? '')];
+      } else {
+        terms = await TermsRequest.getTerms();
       }
-      cntperiod--;
+      if (terms.isEmpty) return null;
+
+      List<PeriodEntry> periods = <PeriodEntry>[];
+      int cntperiod = terms.length;
+      for (var term in terms) {
+        final jsonresult = await _getPeriodJSon(term.intId);
+        final decoded = conv.json.decode(jsonresult);
+        if (decoded['PeriodList'] != null) {
+          final result = decoded['PeriodList'] as List<dynamic>;
+          for (var period in result) {
+            final currPeriod = period as Map<String, dynamic>;
+            periods.add(PeriodEntry(currPeriod['PeriodTypeName'], int.parse(currPeriod['FromDate'].toString().replaceAll('/Date(', '').replaceAll(')/', '')), int.parse(currPeriod['ToDate'].toString().replaceAll('/Date(', '').replaceAll(')/', '')), cntperiod));
+          }
+        }
+        cntperiod--;
+      }
+      return periods;
+    } catch (e) {
+      debug.log("Hiba a régi időszakok lekérésekor: $e");
+      return null;
     }
-    return periods;
   }
 
   static Future<String> _getPeriodJSon(int termID) async{
@@ -2331,7 +2482,7 @@ class MailRequest{
 
     if (storage.DataCache.getIsModernApi()) {
       try {
-        final token = storage.DataCache.getAccessToken();
+        final token = await _APIRequest.getSafeAccessToken();
         String baseUrl = storage.DataCache.getInstituteUrl() ?? '';
 
         int actualPage = page > 0 ? page - 1 : 0;
@@ -2339,32 +2490,40 @@ class MailRequest{
         int lastRow = firstRow + 20;
 
         final url = Uri.parse("$baseUrl/api/Message/GetReceivedMessages?firstRow=$firstRow&lastRow=$lastRow&filterType=0");
-        final responseRaw = await _APIRequest.getRequest(url, bearerToken: token ?? "");
+        final responseRaw = await _APIRequest.getRequest(url, bearerToken: token);
         final decoded = conv.json.decode(responseRaw);
 
+        if (decoded is! Map || decoded['ErrorMessage'] != null || decoded['data'] == null || decoded['data']['receivedMessages'] == null) {
+          return null;
+        }
         List<MailEntry> modernMails = [];
-        if (decoded['data'] != null && decoded['data']['receivedMessages'] != null) {
-          for (var item in decoded['data']['receivedMessages']) {
-            modernMails.add(MailEntry(
-              item['subject'] ?? "Nincs tárgy",
-              "A szöveg letöltéséhez kattints ide...",
-              item['senderName'] ?? "Ismeretlen",
-              DateTime.parse(item['lastPostDate']).millisecondsSinceEpoch,
-              item['unreadedPostCount'] == 0,
-              item['messageId'].toString(),
-            ));
-          }
+        for (var item in decoded['data']['receivedMessages']) {
+          modernMails.add(MailEntry(
+            item['subject'] ?? "Nincs tárgy",
+            (item['detail']?.toString().isNotEmpty == true)
+                ? item['detail'].toString()
+                : "A szöveg letöltéséhez kattints ide...",
+            item['senderName'] ?? "Ismeretlen",
+            DateTime.parse(item['lastPostDate']).millisecondsSinceEpoch,
+            item['unreadedPostCount'] == 0,
+            item['messageId'].toString(),
+          ));
         }
         return modernMails;
       } catch (e) {
         debug.log("Hiba a modern üzenetek lekérésekor: $e");
-        return [];
+        return null;
       }
     }
 
-    final request = await _getMailJson(page);
-    List<MailEntry> mails = getMailEntrysJson(request);
-    return mails;
+    try {
+      final request = await _getMailJson(page);
+      List<MailEntry> mails = getMailEntrysJson(request);
+      return mails;
+    } catch (e) {
+      debug.log("Hiba a régi üzenetek lekérésekor: $e");
+      return null;
+    }
   }
 
   static Future<String> _getMailJson(int page)async{
@@ -2460,38 +2619,121 @@ class MailRequest{
     } catch (_) {}
   }
 
+  static String _decodeHtmlBody(String rawHtml) {
+    if (rawHtml.isEmpty) return '';
+    String text = rawHtml
+        .replaceAll(RegExp(r'<style[^>]*>[\s\S]*?</style>', caseSensitive: false), '')
+        .replaceAll(RegExp(r'<script[^>]*>[\s\S]*?</script>', caseSensitive: false), '')
+        .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
+        .replaceAll(RegExp(r'<li[^>]*>', caseSensitive: false), '• ')
+        .replaceAll(RegExp(r'</(p|div|li|tr|h[1-6])>', caseSensitive: false), '\n')
+        .replaceAll(RegExp(r'<[^>]*>'), '');
+    const namedEntities = <String, String>{
+      '&nbsp;': ' ',
+      '&amp;': '&',
+      '&lt;': '<',
+      '&gt;': '>',
+      '&quot;': '"',
+      '&apos;': "'",
+      '&#39;': "'",
+      '&ndash;': '–',
+      '&mdash;': '—',
+      '&bull;': '•',
+      '&aacute;': 'á',
+      '&Aacute;': 'Á',
+      '&eacute;': 'é',
+      '&Eacute;': 'É',
+      '&iacute;': 'í',
+      '&Iacute;': 'Í',
+      '&oacute;': 'ó',
+      '&Oacute;': 'Ó',
+      '&ouml;': 'ö',
+      '&Ouml;': 'Ö',
+      '&uacute;': 'ú',
+      '&Uacute;': 'Ú',
+      '&uuml;': 'ü',
+      '&Uuml;': 'Ü',
+      '&rsquo;': '’',
+      '&lsquo;': '‘',
+      '&rdquo;': '”',
+      '&ldquo;': '“',
+    };
+    namedEntities.forEach((entity, char) {
+      text = text.replaceAll(entity, char);
+    });
+    text = text.replaceAllMapped(RegExp(r'&#(\d+);'), (m) {
+      final code = int.tryParse(m.group(1) ?? '');
+      return (code != null && code > 0) ? String.fromCharCode(code) : '';
+    });
+    text = text.replaceAllMapped(RegExp(r'&#x([0-9a-fA-F]+);'), (m) {
+      final code = int.tryParse(m.group(1) ?? '', radix: 16);
+      return (code != null && code > 0) ? String.fromCharCode(code) : '';
+    });
+    return text.replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+  }
+
   static Future<String> getMailContent(String messageId, String oldDetails) async {
     if (storage.DataCache.getIsDemoAccount() ?? false) {
       return oldDetails;
     }
 
+    final cachedBody = storage.DataCache.getCachedMailBody(messageId);
+    if (!storage.DataCache.getHasNetwork()) {
+      if (cachedBody != null && cachedBody.isNotEmpty) {
+        return cachedBody;
+      }
+      if (oldDetails.isNotEmpty && !oldDetails.startsWith("A szöveg letöltéséhez")) {
+        return oldDetails;
+      }
+      return "Offline módban az üzenet törzse csak a korábban már megnyitott leveleknél érhető el.";
+    }
+
     if (storage.DataCache.getIsModernApi()) {
       try {
-        final token = storage.DataCache.getAccessToken();
+        final token = await _APIRequest.getSafeAccessToken();
         String baseUrl = storage.DataCache.getInstituteUrl() ?? '';
         final url = Uri.parse("$baseUrl/api/Messages/$messageId/Posts?messageId=$messageId");
 
-        String responseRaw = await _APIRequest.getRequest(url, bearerToken: token ?? "");
+        String responseRaw = await _APIRequest.getRequest(url, bearerToken: token);
 
-        // retry if 500 status
-        if (responseRaw.contains("Hiba történt") || responseRaw.contains('"statusCode":500')) {
-          await Future.delayed(const Duration(milliseconds: 200)); // Vár egy picit
-          responseRaw = await _APIRequest.getRequest(url, bearerToken: token ?? ""); // Újra beküldi
+        if (responseRaw.contains("Hiba történt") ||
+            responseRaw.contains('"statusCode":500') ||
+            responseRaw.contains('"ErrorMessage"')) {
+          await Future.delayed(const Duration(milliseconds: 350));
+          final freshToken = await _APIRequest.getSafeAccessToken();
+          responseRaw = await _APIRequest.getRequest(url, bearerToken: freshToken);
         }
-        // ---------------------------------------------------
 
         final decoded = conv.json.decode(responseRaw);
+        if (decoded is Map && decoded['ErrorMessage'] != null) {
+          if (cachedBody != null && cachedBody.isNotEmpty) return cachedBody;
+          throw Exception(decoded['ErrorMessage'].toString());
+        }
 
-        if (decoded['data'] != null && decoded['data']['posts'] != null && decoded['data']['posts'].isNotEmpty) {
+        if (decoded is Map &&
+            decoded['data'] != null &&
+            decoded['data']['posts'] is List &&
+            (decoded['data']['posts'] as List).isNotEmpty) {
           final postsList = decoded['data']['posts'] as List<dynamic>;
-          final firstPost = postsList[0];
 
           // Collect all unread postIds in thread to mark read on server
           final unreadIds = <String>[];
+          final formattedPosts = <String>[];
           for (var p in postsList) {
+            if (p is! Map) continue;
             final pid = p['postId']?.toString();
             if (pid != null && p['isRead'] != true) {
               unreadIds.add(pid);
+            }
+            final rawHtml = (p['htmlText'] ?? p['text'] ?? p['body'] ?? p['content'] ?? '').toString();
+            final decodedText = _decodeHtmlBody(rawHtml);
+            if (decodedText.isNotEmpty) {
+              if (postsList.length > 1) {
+                final author = (p['senderName'] ?? p['authorName'] ?? '').toString().trim();
+                formattedPosts.add(author.isNotEmpty ? "[$author]\n$decodedText" : decodedText);
+              } else {
+                formattedPosts.add(decodedText);
+              }
             }
           }
           if (unreadIds.isNotEmpty) {
@@ -2499,20 +2741,21 @@ class MailRequest{
             final body = conv.jsonEncode({"postIds": unreadIds});
             unawaited(_APIRequest.postRequestWithRetry(processedUrl, body));
           }
-          String rawHtml = firstPost['htmlText'] ?? "";
-          String cleanText = rawHtml
-              .replaceAll(RegExp(r'<style[^>]*>[\s\S]*?</style>'), '')
-              .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
-              .replaceAll(RegExp(r'</p>'), '\n\n')
-              .replaceAll(RegExp(r'<[^>]*>'), '')
-              .replaceAll('&nbsp;', ' ')
-              .trim();
-          return cleanText;
+          final cleanText = formattedPosts.join('\n\n────────────────\n\n').trim();
+          if (cleanText.isNotEmpty) {
+            await storage.DataCache.setCachedMailBody(messageId, cleanText);
+            return cleanText;
+          }
+          return cachedBody ?? "Az üzenet tartalma üres vagy nem tölthető be.";
         } else {
-          return "Az üzenet tartalma üres vagy nem tölthető be.";
+          if (cachedBody != null && cachedBody.isNotEmpty) return cachedBody;
+          throw Exception("Az üzenet tartalma jelenleg nem tölthető be a szerverről.");
         }
       } catch (e) {
-        return "Hálózati hiba történt az üzenet letöltésekor.";
+        if (cachedBody != null && cachedBody.isNotEmpty) {
+          return cachedBody;
+        }
+        rethrow;
       }
     }
     return oldDetails;
@@ -3345,6 +3588,13 @@ class CashinEntry{
         submittedCount: json['submittedCount'] ?? 0,
       );
     }
+
+    Map<String, dynamic> toJson() => {
+      'availableCount': availableCount,
+      'startedCount': startedCount,
+      'sentBackToCorrectionCount': sentBackToCorrectionCount,
+      'submittedCount': submittedCount,
+    };
   }
 
   class PetitionTemplate {
@@ -3530,6 +3780,18 @@ class CashinEntry{
       return '$raw/ujhallgato';
     }
 
+    static PetitionCounts? getCachedPetitionCounts() {
+      final raw = storage.DataCache.getCachedPetitionCountsRaw();
+      if (raw == null || raw.isEmpty) return null;
+      try {
+        final dec = conv.jsonDecode(raw);
+        if (dec is Map<String, dynamic>) {
+          return PetitionCounts.fromJson(dec);
+        }
+      } catch (_) {}
+      return null;
+    }
+
     static Future<PetitionCounts?> getPetitionCounts() async {
       try {
         final baseUrl = getModernApiBase();
@@ -3537,7 +3799,9 @@ class CashinEntry{
         final responseBody = await _APIRequest.getRequest(url, bearerToken: storage.DataCache.getAccessToken() ?? '');
         final decoded = conv.jsonDecode(responseBody);
         if (decoded['data'] != null) {
-          return PetitionCounts.fromJson(decoded['data']);
+          final counts = PetitionCounts.fromJson(decoded['data']);
+          await storage.DataCache.setCachedPetitionCountsRaw(conv.jsonEncode(counts.toJson()));
+          return counts;
         }
       } catch (e) {
         debug.log('Error fetching petition counts: $e');
@@ -3545,7 +3809,7 @@ class CashinEntry{
       return null;
     }
 
-    static Future<List<PetitionTemplate>> getAvailableTemplates({int firstRow = 0, int lastRow = 100}) async {
+    static Future<List<PetitionTemplate>?> getAvailableTemplates({int firstRow = 0, int lastRow = 100}) async {
       try {
         final baseUrl = getModernApiBase();
         final url = Uri.parse('$baseUrl${URLs.PETITIONS_TEMPLATES_URL}?sortAndPage.firstRow=$firstRow&sortAndPage.lastRow=$lastRow&sortAndPage.templateName=asc');
@@ -3558,10 +3822,10 @@ class CashinEntry{
       } catch (e) {
         debug.log('Error fetching petition templates: $e');
       }
-      return [];
+      return null;
     }
 
-    static Future<List<SubmittedPetition>> getSubmittedPetitions({int firstRow = 0, int lastRow = 100}) async {
+    static Future<List<SubmittedPetition>?> getSubmittedPetitions({int firstRow = 0, int lastRow = 100}) async {
       try {
         final baseUrl = getModernApiBase();
         final url = Uri.parse('$baseUrl${URLs.PETITIONS_SUBMITTED_URL}?sortAndPage.firstRow=$firstRow&sortAndPage.lastRow=$lastRow&sortAndPage.submissionDate=desc');
@@ -3574,7 +3838,7 @@ class CashinEntry{
       } catch (e) {
         debug.log('Error fetching submitted petitions: $e');
       }
-      return [];
+      return null;
     }
 
     static Future<Map<String, dynamic>?> getStudentRequestForm(String templateId) async {
@@ -3637,7 +3901,7 @@ class CashinEntry{
       return null;
     }
 
-    static Future<List<StartedPetition>> getStartedPetitions({int firstRow = 0, int lastRow = 50}) async {
+    static Future<List<StartedPetition>?> getStartedPetitions({int firstRow = 0, int lastRow = 50}) async {
       try {
         final baseUrl = getModernApiBase();
         final url = Uri.parse('$baseUrl${URLs.PETITIONS_STARTED_TEMPLATES_URL}?sortAndPage.firstRow=$firstRow&sortAndPage.lastRow=$lastRow&sortAndPage.templateName=asc');
@@ -3650,7 +3914,7 @@ class CashinEntry{
       } catch (e) {
         debug.log('Error fetching started petitions: $e');
       }
-      return [];
+      return null;
     }
 
     static Future<Map<String, dynamic>?> getStartedRequestFormTemplateDetails(String templateId) async {
@@ -4332,7 +4596,7 @@ class CashinEntry{
       return null;
     }
 
-    static Future<List<StorageDocumentItem>> getDocumentsUploadedForStudent({int firstRow = 0, int lastRow = 50}) async {
+    static Future<List<StorageDocumentItem>?> getDocumentsUploadedForStudent({int firstRow = 0, int lastRow = 50}) async {
       try {
         final baseUrl = PetitionsRequest.getModernApiBase();
         final url = Uri.parse('$baseUrl${URLs.DOCUMENT_STORAGE_FOR_STUDENT_URL}?sortAndPage.firstRow=$firstRow&sortAndPage.lastRow=$lastRow');
@@ -4347,10 +4611,10 @@ class CashinEntry{
       } catch (e) {
         debug.log('Error fetching DocumentsUploadedForStudent: $e');
       }
-      return [];
+      return null;
     }
 
-    static Future<List<StorageDocumentItem>> getDocumentsUploadedByStudent({int firstRow = 0, int lastRow = 50}) async {
+    static Future<List<StorageDocumentItem>?> getDocumentsUploadedByStudent({int firstRow = 0, int lastRow = 50}) async {
       try {
         final baseUrl = PetitionsRequest.getModernApiBase();
         final url = Uri.parse('$baseUrl${URLs.DOCUMENT_STORAGE_BY_STUDENT_URL}?sortAndPage.firstRow=$firstRow&sortAndPage.lastRow=$lastRow&sortAndPage.documentationName=asc');
@@ -4365,10 +4629,10 @@ class CashinEntry{
       } catch (e) {
         debug.log('Error fetching DocumentsUploadedByStudent: $e');
       }
-      return [];
+      return null;
     }
 
-    static Future<List<StorageDocumentItem>> getTrDocuments({int firstRow = 0, int lastRow = 50}) async {
+    static Future<List<StorageDocumentItem>?> getTrDocuments({int firstRow = 0, int lastRow = 50}) async {
       try {
         final baseUrl = PetitionsRequest.getModernApiBase();
         final url = Uri.parse('$baseUrl${URLs.DOCUMENT_STORAGE_TR_URL}?request.isOnlyCertificated=false&request.mustBeCertified=false&request.isOnlyLegalRemediableFilter=false&sortAndPage.firstRow=$firstRow&sortAndPage.lastRow=$lastRow&sortAndPage.documentationName=asc');
@@ -4383,7 +4647,7 @@ class CashinEntry{
       } catch (e) {
         debug.log('Error fetching TrDocuments: $e');
       }
-      return [];
+      return null;
     }
 
     static Future<Uint8List?> downloadDocumentPdf(String docId) async {
@@ -4406,7 +4670,10 @@ class CashinEntry{
 
   class TaskItem {
     final String unipollReportId;
+    final String suggestedMarkId;
     final String subjectId;
+    final String subjectCode;
+    final String subjectMark;
     final String name;
     final String deadLine;
     final String taskType;
@@ -4415,7 +4682,10 @@ class CashinEntry{
 
     TaskItem({
       required this.unipollReportId,
+      this.suggestedMarkId = '',
       required this.subjectId,
+      this.subjectCode = '',
+      this.subjectMark = '',
       required this.name,
       required this.deadLine,
       required this.taskType,
@@ -4423,24 +4693,49 @@ class CashinEntry{
       this.statusReason,
     });
 
+    bool get isSuggestedMark => taskType.toLowerCase() == 'suggestedmark' || suggestedMarkId.isNotEmpty;
+
     factory TaskItem.fromJson(Map<String, dynamic> json) {
-      String? reason;
-      if (json['uiDisplayState'] != null && json['uiDisplayState']['reasons'] is List) {
+      String? reason = json['statusReason']?.toString();
+      if (reason == null && json['uiDisplayState'] != null && json['uiDisplayState']['reasons'] is List) {
         final reasons = json['uiDisplayState']['reasons'] as List;
         if (reasons.isNotEmpty) {
           reason = reasons.first.toString();
         }
       }
+      final type = json['taskType']?.toString() ?? 'Questionnaire';
+      final subjName = json['subjectName']?.toString() ?? '';
+      final subjMark = json['subjectMark']?.toString() ?? '';
+      final rawName = json['name']?.toString() ?? '';
+      final computedName = rawName.isNotEmpty
+          ? rawName
+          : (subjMark.isNotEmpty ? '$subjName ($subjMark)' : subjName);
       return TaskItem(
-        unipollReportId: json['unipollReportId'] ?? '',
-        subjectId: json['subjectId'] ?? '',
-        name: json['name'] ?? '',
-        deadLine: json['deadLine'] ?? '',
-        taskType: json['taskType'] ?? 'Questionnaire',
-        created: json['created'] ?? '',
+        unipollReportId: json['unipollReportId']?.toString() ?? '',
+        suggestedMarkId: json['suggestedMarkId']?.toString() ?? '',
+        subjectId: json['subjectId']?.toString() ?? '',
+        subjectCode: json['subjectCode']?.toString() ?? '',
+        subjectMark: subjMark,
+        name: computedName,
+        deadLine: json['deadLine']?.toString() ?? '',
+        taskType: type,
+        created: json['created']?.toString() ?? '',
         statusReason: reason,
       );
     }
+
+    Map<String, dynamic> toJson() => {
+      'unipollReportId': unipollReportId,
+      'suggestedMarkId': suggestedMarkId,
+      'subjectId': subjectId,
+      'subjectCode': subjectCode,
+      'subjectMark': subjectMark,
+      'name': name,
+      'deadLine': deadLine,
+      'taskType': taskType,
+      'created': created,
+      'statusReason': statusReason,
+    };
 
     DateTime? get deadlineDate => DateTime.tryParse(deadLine);
 
@@ -4481,13 +4776,14 @@ class CashinEntry{
     });
 
     factory QuestionnaireItem.fromJson(Map<String, dynamic> json, {bool isFinished = false}) {
-      String? reason;
-      if (json['uiDisplayState'] != null && json['uiDisplayState']['reasons'] is List) {
+      String? reason = json['statusReason']?.toString();
+      if (reason == null && json['uiDisplayState'] != null && json['uiDisplayState']['reasons'] is List) {
         final reasons = json['uiDisplayState']['reasons'] as List;
         if (reasons.isNotEmpty) {
           reason = reasons.first.toString();
         }
       }
+      final finished = (json['isFinished'] is bool) ? (json['isFinished'] as bool) : isFinished;
       return QuestionnaireItem(
         unipollReportId: json['unipollReportId'] ?? '',
         title: json['title'] ?? '',
@@ -4499,10 +4795,25 @@ class CashinEntry{
         termName: json['termName'] ?? '',
         subjectId: json['subjectId'] ?? '',
         unipollSurveyId: json['unipollSurveyId'] ?? '',
-        statusReason: reason ?? (isFinished ? "Kitöltve" : "Nincs kitöltve"),
-        isFinished: isFinished,
+        statusReason: reason ?? (finished ? "Kitöltve" : "Nincs kitöltve"),
+        isFinished: finished,
       );
     }
+
+    Map<String, dynamic> toJson() => {
+      'unipollReportId': unipollReportId,
+      'title': title,
+      'subjectName': subjectName,
+      'subjectCode': subjectCode,
+      'courseCode': courseCode,
+      'toDate': toDate,
+      'termId': termId,
+      'termName': termName,
+      'subjectId': subjectId,
+      'unipollSurveyId': unipollSurveyId,
+      'statusReason': statusReason,
+      'isFinished': isFinished,
+    };
 
     DateTime? get deadlineDate => DateTime.tryParse(toDate);
 
@@ -4539,9 +4850,65 @@ class CashinEntry{
         numberOfUnregisteredSubjects: json['numberOfUnregisteredSubjects'] ?? 0,
       );
     }
+
+    Map<String, dynamic> toJson() => {
+      'numberOfQuestionnaires': numberOfQuestionnaires,
+      'numberOfPayments': numberOfPayments,
+      'numberOfSuggestedMark': numberOfSuggestedMark,
+      'numberOfImpositionStatement': numberOfImpositionStatement,
+      'numberOfUnregisteredSubjects': numberOfUnregisteredSubjects,
+    };
   }
 
   class TasksRequest {
+    static TaskCounts? getCachedTaskCounts() {
+      final raw = storage.DataCache.getCachedTaskCountsRaw();
+      if (raw == null || raw.isEmpty) return null;
+      try {
+        final dec = conv.jsonDecode(raw);
+        if (dec is Map<String, dynamic>) {
+          return TaskCounts.fromJson(dec);
+        }
+      } catch (_) {}
+      return null;
+    }
+
+    static List<TaskItem> getCachedTasks() {
+      final raw = storage.DataCache.getCachedDashboardTasksRaw();
+      if (raw == null || raw.isEmpty) return [];
+      try {
+        final dec = conv.jsonDecode(raw);
+        if (dec is List) {
+          return dec.whereType<Map>().map((e) => TaskItem.fromJson(Map<String, dynamic>.from(e))).toList();
+        }
+      } catch (_) {}
+      return [];
+    }
+
+    static List<QuestionnaireItem> getCachedQuestionnaires() {
+      final raw = storage.DataCache.getCachedActiveQuestionnairesRaw();
+      if (raw == null || raw.isEmpty) return [];
+      try {
+        final dec = conv.jsonDecode(raw);
+        if (dec is List) {
+          return dec.whereType<Map>().map((e) => QuestionnaireItem.fromJson(Map<String, dynamic>.from(e), isFinished: false)).toList();
+        }
+      } catch (_) {}
+      return [];
+    }
+
+    static List<QuestionnaireItem> getCachedFinishedQuestionnaires() {
+      final raw = storage.DataCache.getCachedFinishedQuestionnairesRaw();
+      if (raw == null || raw.isEmpty) return [];
+      try {
+        final dec = conv.jsonDecode(raw);
+        if (dec is List) {
+          return dec.whereType<Map>().map((e) => QuestionnaireItem.fromJson(Map<String, dynamic>.from(e), isFinished: true)).toList();
+        }
+      } catch (_) {}
+      return [];
+    }
+
     static Future<TaskCounts?> getTaskCounts() async {
       try {
         final baseUrl = PetitionsRequest.getModernApiBase();
@@ -4550,6 +4917,7 @@ class CashinEntry{
         final decoded = conv.jsonDecode(response);
         if (decoded['data'] != null && decoded['data'] is Map<String, dynamic>) {
           final counts = TaskCounts.fromJson(decoded['data']);
+          await storage.DataCache.setCachedTaskCountsRaw(conv.jsonEncode(counts.toJson()));
           await storage.saveInt('CachedTasksCount', counts.numberOfQuestionnaires);
           return counts;
         }
@@ -4559,7 +4927,7 @@ class CashinEntry{
       return null;
     }
 
-    static Future<List<TaskItem>> getTasks() async {
+    static Future<List<TaskItem>?> getTasks() async {
       try {
         final baseUrl = PetitionsRequest.getModernApiBase();
         final url = Uri.parse('$baseUrl${URLs.DASHBOARD_TASKS_URL}');
@@ -4567,48 +4935,55 @@ class CashinEntry{
         final decoded = conv.jsonDecode(response);
         if (decoded['data'] != null && decoded['data'] is List) {
           final list = (decoded['data'] as List).map((t) => TaskItem.fromJson(t)).toList();
+          await storage.DataCache.setCachedDashboardTasksRaw(conv.jsonEncode(list.map((e) => e.toJson()).toList()));
           if (list.isNotEmpty) {
             await storage.saveInt('CachedTasksCount', list.length);
             await storage.saveString('CachedTasksTopTitle', list.first.name);
             final days = list.first.remainingDays;
             await storage.saveString('CachedTasksTopDeadline', days > 0 ? "Határidő: még $days nap" : "Hamarosan lejár!");
+          } else {
+            await storage.saveInt('CachedTasksCount', 0);
           }
           return list;
         }
       } catch (e) {
         debug.log('Error fetching tasks: $e');
       }
-      return [];
+      return null;
     }
 
-    static Future<List<QuestionnaireItem>> getQuestionnaires({int firstRow = 0, int lastRow = 50}) async {
+    static Future<List<QuestionnaireItem>?> getQuestionnaires({int firstRow = 0, int lastRow = 50}) async {
       try {
         final baseUrl = PetitionsRequest.getModernApiBase();
         final url = Uri.parse('$baseUrl${URLs.QUESTIONNAIRES_URL}?firstRow=$firstRow&lastRow=$lastRow');
         final response = await _APIRequest.getRequest(url, bearerToken: storage.DataCache.getAccessToken() ?? '');
         final decoded = conv.jsonDecode(response);
         if (decoded['data'] != null && decoded['data'] is List) {
-          return (decoded['data'] as List).map((q) => QuestionnaireItem.fromJson(q, isFinished: false)).toList();
+          final list = (decoded['data'] as List).map((q) => QuestionnaireItem.fromJson(q, isFinished: false)).toList();
+          await storage.DataCache.setCachedActiveQuestionnairesRaw(conv.jsonEncode(list.map((e) => e.toJson()).toList()));
+          return list;
         }
       } catch (e) {
         debug.log('Error fetching questionnaires: $e');
       }
-      return [];
+      return null;
     }
 
-    static Future<List<QuestionnaireItem>> getFinishedQuestionnaires({int firstRow = 0, int lastRow = 50}) async {
+    static Future<List<QuestionnaireItem>?> getFinishedQuestionnaires({int firstRow = 0, int lastRow = 50}) async {
       try {
         final baseUrl = PetitionsRequest.getModernApiBase();
         final url = Uri.parse('$baseUrl${URLs.QUESTIONNAIRES_FINISHED_URL}?firstRow=$firstRow&lastRow=$lastRow');
         final response = await _APIRequest.getRequest(url, bearerToken: storage.DataCache.getAccessToken() ?? '');
         final decoded = conv.jsonDecode(response);
         if (decoded['data'] != null && decoded['data'] is List) {
-          return (decoded['data'] as List).map((q) => QuestionnaireItem.fromJson(q, isFinished: true)).toList();
+          final list = (decoded['data'] as List).map((q) => QuestionnaireItem.fromJson(q, isFinished: true)).toList();
+          await storage.DataCache.setCachedFinishedQuestionnairesRaw(conv.jsonEncode(list.map((e) => e.toJson()).toList()));
+          return list;
         }
       } catch (e) {
         debug.log('Error fetching finished questionnaires: $e');
       }
-      return [];
+      return null;
     }
 
     static Future<String?> getUnipollFillUrl({
@@ -4657,6 +5032,1265 @@ class CashinEntry{
     }
   }
 
+class SubjectRegistrationCatalogResult {
+  final List<Map<String, dynamic>> rawSubjects;
+  final int estimatedCurrentSemester;
+  final int maxCurriculumSemester;
+  final bool isLiveNeptunData;
+  final String sourceLabel;
+  final Map<String, dynamic> activeTermMeta;
+
+  const SubjectRegistrationCatalogResult({
+    required this.rawSubjects,
+    required this.estimatedCurrentSemester,
+    required this.maxCurriculumSemester,
+    required this.isLiveNeptunData,
+    required this.sourceLabel,
+    this.activeTermMeta = const {},
+  });
+}
+
+class SubjectRegistrationRequest {
+  static const int _catalogSchemaVersion = 2;
+
+  static SubjectRegistrationCatalogResult? getCachedCatalog({String? termId}) {
+    final raw = storage.DataCache.getCachedRegCatalogRaw();
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = conv.jsonDecode(raw);
+      if (decoded is Map) {
+        if ((decoded['schemaVersion'] as num?)?.toInt() != _catalogSchemaVersion) {
+          return null;
+        }
+        final storedTerm = decoded['termId']?.toString() ?? '';
+        final wantedTerm = termId ?? storage.DataCache.getSelectedTermId() ?? '';
+        if (wantedTerm.isNotEmpty && storedTerm.isNotEmpty && storedTerm != wantedTerm) {
+          return null;
+        }
+        final list = (decoded['subjects'] is List)
+            ? (decoded['subjects'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+            : <Map<String, dynamic>>[];
+        if (list.isEmpty) return null;
+        final meta = (decoded['activeTermMeta'] is Map)
+            ? Map<String, dynamic>.from(decoded['activeTermMeta'] as Map)
+            : <String, dynamic>{};
+        return SubjectRegistrationCatalogResult(
+          rawSubjects: list,
+          estimatedCurrentSemester: (decoded['currentSemester'] as num?)?.toInt() ?? 1,
+          maxCurriculumSemester: (decoded['maxSemester'] as num?)?.toInt() ?? 6,
+          isLiveNeptunData: decoded['isLive'] == true,
+          sourceLabel: decoded['sourceLabel']?.toString() ?? 'Gyorsítótár (Neptun)',
+          activeTermMeta: meta,
+        );
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static int? _weekdayFromEpoch(int epochMs) {
+    if (epochMs <= 0) return null;
+    final dt = DateTime.fromMillisecondsSinceEpoch(epochMs);
+    final idx = dt.weekday - 1;
+    return (idx >= 0 && idx <= 4) ? idx : null;
+  }
+
+  static int? _parseDayToken(String token, {int? numericDayOfWeek}) {
+    final lower = token.trim().toLowerCase();
+    if (lower.isNotEmpty) {
+      if (lower.startsWith('hét') || lower.startsWith('het') || lower == 'h' || lower.startsWith('mon')) return 0;
+      if (lower.startsWith('ked') || lower == 'k' || lower.startsWith('tue')) return 1;
+      if (lower.startsWith('sze') || lower == 'sz' || lower.startsWith('wed')) return 2;
+      if (lower.startsWith('csü') || lower.startsWith('csu') || lower == 'cs' || lower.startsWith('thu')) return 3;
+      if (lower.startsWith('pén') || lower.startsWith('pen') || lower == 'p' || lower.startsWith('fri')) return 4;
+      if (lower.startsWith('szo') || lower.startsWith('sat')) return 5;
+      if (lower.startsWith('vas') || lower == 'v' || lower.startsWith('sun')) return 6;
+    }
+    if (numericDayOfWeek != null && numericDayOfWeek >= 1 && numericDayOfWeek <= 7) {
+      return numericDayOfWeek - 1;
+    }
+    return null;
+  }
+
+  static List<Map<String, dynamic>> _parseTimeTableInformation(String rawInfo) {
+    final slots = <Map<String, dynamic>>[];
+    if (rawInfo.trim().isEmpty) return slots;
+    final parts = rawInfo.split(RegExp(r'[;,]'));
+    final rx = RegExp(
+      r'(?:([A-Za-zÁÉÍÓÖŐÚÜŰáéíóöőúüű]+)\s*:\s*)?(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})(?:\s*\(([^)]*)\))?',
+    );
+    for (final part in parts) {
+      for (final m in rx.allMatches(part)) {
+        final dayToken = m.group(1) ?? '';
+        final dayIdx = _parseDayToken(dayToken) ?? -1;
+        final sh = int.tryParse(m.group(2) ?? '');
+        final sm = int.tryParse(m.group(3) ?? '');
+        final eh = int.tryParse(m.group(4) ?? '');
+        final em = int.tryParse(m.group(5) ?? '');
+        final room = (m.group(6) ?? '').trim();
+        if (sh != null && sm != null && eh != null && em != null) {
+          slots.add({
+            'day': dayIdx,
+            'startH': sh,
+            'startM': sm,
+            'endH': eh,
+            'endM': em,
+            'room': room,
+          });
+        }
+      }
+    }
+    return slots;
+  }
+
+  static ({int? grade, bool isCompleted, bool hasFailed, String statusLabel, List<String> reasons}) _extractStatusFromItem(
+    Map<String, dynamic> item, {
+    bool closedPastTerm = false,
+  }) {
+    bool isCompleted = item['completed'] == true ||
+        item['isCompleted'] == true ||
+        item['passed'] == true;
+    bool hasFailed = false;
+    int? grade = (item['grade'] as num?)?.toInt() ?? (item['resultValue'] as num?)?.toInt();
+    String statusLabel = '';
+    final reasons = <String>[];
+
+    final curStatuses = item['curriculumStatuses'];
+    if (curStatuses is Map) {
+      if (curStatuses['isSuccessful'] == true) {
+        isCompleted = true;
+        if (statusLabel.isEmpty) statusLabel = 'Teljesített';
+      }
+      if (curStatuses['isStarted'] == true &&
+          curStatuses['isSuccessful'] != true &&
+          curStatuses['isTakenInCurrentSemester'] != true) {
+        hasFailed = true;
+      }
+    }
+
+    final ui = item['uiDisplayState'];
+    if (ui is Map) {
+      final uiType = (ui['type'] as num?)?.toInt() ?? 0;
+      if (uiType == 1) isCompleted = true;
+      if (ui['reasons'] is List) {
+        for (final r in (ui['reasons'] as List)) {
+          final rawStr = r.toString().trim();
+          if (rawStr.isEmpty) continue;
+          reasons.add(rawStr);
+          final lower = rawStr.toLowerCase();
+          if (lower.contains('teljesített') || lower.contains('aláírva') || lower.contains('megfelelt')) {
+            isCompleted = true;
+            if (statusLabel.isEmpty) statusLabel = rawStr;
+          }
+          if (lower.contains('megtagadva') || lower.contains('nem teljesített') || lower.contains('elégtelen') || lower.contains('tilt')) {
+            hasFailed = true;
+            statusLabel = rawStr;
+          }
+          final parsedG = MarkbookRequest.parseTextToGrade(rawStr);
+          if (parsedG > 0) {
+            grade = parsedG;
+            statusLabel = rawStr;
+            if (parsedG == 1) {
+              hasFailed = true;
+              isCompleted = false;
+            } else {
+              isCompleted = true;
+            }
+          }
+        }
+      }
+    }
+
+    final indexVal = item['indexLineEntryValue']?.toString().trim() ?? '';
+    if (indexVal.isNotEmpty) {
+      final parsedG = MarkbookRequest.parseTextToGrade(indexVal);
+      if (parsedG > 0) {
+        grade = parsedG;
+        statusLabel = '$indexVal ($parsedG)';
+        if (parsedG == 1) {
+          hasFailed = true;
+          isCompleted = false;
+        } else {
+          isCompleted = true;
+        }
+      } else {
+        if (statusLabel.isEmpty) statusLabel = indexVal;
+        if (indexVal.toLowerCase().contains('megtagadva') || indexVal.toLowerCase().contains('nem felelt')) {
+          hasFailed = true;
+        } else if (indexVal.toLowerCase().contains('aláírva') || indexVal.toLowerCase().contains('teljesített')) {
+          isCompleted = true;
+        }
+      }
+    }
+
+    final timesTaken = (item['numberOfTimesTakingSubject'] as num?)?.toInt() ?? 1;
+    if (timesTaken > 1 && !isCompleted) {
+      hasFailed = true;
+    }
+    if (closedPastTerm && !isCompleted) {
+      hasFailed = true;
+    }
+
+    return (
+      grade: grade,
+      isCompleted: isCompleted,
+      hasFailed: hasFailed,
+      statusLabel: statusLabel,
+      reasons: reasons,
+    );
+  }
+
+  static bool _isSubjectRequiredFromTypeStr(String rawType) {
+    final lower = rawType.toLowerCase();
+    if (lower.contains('szabadon')) return false;
+    if (lower.contains('kötelezően választható') || lower.contains('kotelezően valaszthato')) {
+      return false; // Választható blokkból nem mind kötelező önmagában elmaradásként
+    }
+    if (lower.contains('választható')) return false;
+    return true;
+  }
+
+  static String _normalizeSubjectTypeLabel(String rawType) {
+    final lower = rawType.toLowerCase();
+    if (lower.contains('szabadon')) return 'Szabadon választható';
+    if (lower.contains('kötelezően vál')) return 'Kötelezően választható';
+    if (rawType.trim().isNotEmpty) return rawType.trim();
+    return 'Kötelező törzsanyag';
+  }
+
+  static Map<String, dynamic> _parseCourseDetailMap(
+    Map<String, dynamic> rc, {
+    required String subjectKey,
+    bool forceSigned = false,
+  }) {
+    final courseId = (rc['id'] ?? rc['courseId'] ?? '').toString().trim();
+    final cCode = (rc['code'] ?? rc['courseCode'] ?? '').toString().trim();
+    final cType = (rc['type'] ?? rc['courseTypeName'] ?? rc['courseType'] ?? 'Kurzus').toString().trim();
+    final tutor = (rc['tutorName'] ?? rc['courseTutor'] ?? rc['teacher'] ?? 'Neptun oktató').toString().trim();
+    final lang = (rc['language'] ?? rc['faculty'] ?? 'Magyar').toString().trim();
+    final isSigned = forceSigned || rc['isSigned'] == true;
+    final isWaiting = rc['isOnWaitingList'] == true;
+    final isFull = rc['isFull'] == true;
+    final limit = rc['maxLimit'] ?? rc['limit'];
+    final regCnt = rc['registeredStudentsCount'] ?? rc['studentCount'];
+    String slotsStr;
+    if (regCnt != null && limit != null) {
+      slotsStr = '$regCnt/$limit';
+    } else if (isSigned && limit != null) {
+      slotsStr = 'Felvéve (max $limit)';
+    } else if (isSigned) {
+      slotsStr = 'Felvéve';
+    } else if (isFull) {
+      slotsStr = 'Betelt';
+    } else {
+      slotsStr = 'Elérhető';
+    }
+
+    final parsedSlots = <Map<String, dynamic>>[];
+    if (rc['classInstanceInfos'] is List && (rc['classInstanceInfos'] as List).isNotEmpty) {
+      for (final info in (rc['classInstanceInfos'] as List)) {
+        if (info is! Map) continue;
+        final dayIdx = _parseDayToken(
+              info['dayOfWeekText']?.toString() ?? '',
+              numericDayOfWeek: (info['dayOfWeek'] as num?)?.toInt(),
+            ) ??
+            -1;
+        final stParts = (info['startTime']?.toString() ?? '').split(':');
+        final enParts = (info['endTime']?.toString() ?? '').split(':');
+        final sH = stParts.isNotEmpty ? int.tryParse(stParts[0]) : null;
+        final sM = stParts.length > 1 ? int.tryParse(stParts[1]) : null;
+        final eH = enParts.isNotEmpty ? int.tryParse(enParts[0]) : null;
+        final eM = enParts.length > 1 ? int.tryParse(enParts[1]) : null;
+        final rm = (info['rooms'] ?? info['room'] ?? rc['room'] ?? '').toString().trim();
+        if (sH != null && sM != null && eH != null && eM != null) {
+          parsedSlots.add({
+            'day': dayIdx,
+            'startH': sH,
+            'startM': sM,
+            'endH': eH,
+            'endM': eM,
+            'room': rm,
+          });
+        }
+      }
+    }
+
+    if (parsedSlots.isEmpty && rc['timeTableInformation'] != null) {
+      parsedSlots.addAll(_parseTimeTableInformation(rc['timeTableInformation'].toString()));
+    }
+
+    final firstSlot = parsedSlots.isNotEmpty ? parsedSlots.first : null;
+    final extraSlots = parsedSlots.length > 1 ? parsedSlots.sublist(1) : const <Map<String, dynamic>>[];
+    final fallbackRoom = (rc['room']?.toString().trim().isNotEmpty == true)
+        ? rc['room'].toString().trim()
+        : (rc['teachingMethod']?.toString().trim().isNotEmpty == true &&
+                rc['teachingMethod']?.toString() != 'Nincs megadva'
+            ? rc['teachingMethod'].toString().trim()
+            : 'Időpont nélküli');
+
+    final compGroup = rc['comparationTypeId']?.toString().trim() ?? '';
+    final normalizedGroup = compGroup.isNotEmpty ? compGroup : 'g_${cType.toLowerCase()}';
+    final effectiveId = courseId.isNotEmpty
+        ? courseId
+        : 'live_${subjectKey}_${cCode.isNotEmpty ? cCode : cType}';
+
+    return {
+      'id': effectiveId,
+      'code': cCode.isNotEmpty ? cCode : cType,
+      'type': cType.isNotEmpty ? cType : 'Kurzus',
+      'day': firstSlot != null ? firstSlot['day'] : -1,
+      'startH': firstSlot?['startH'],
+      'startM': firstSlot?['startM'],
+      'endH': firstSlot?['endH'],
+      'endM': firstSlot?['endM'],
+      'room': (firstSlot != null && (firstSlot['room']?.toString().isNotEmpty == true))
+          ? firstSlot['room']
+          : fallbackRoom,
+      'tutor': tutor.isNotEmpty ? tutor : 'Oktató',
+      'slots': slotsStr,
+      'isMandatory': !cType.toLowerCase().contains('vizsgakurzus'),
+      'isAlternate': !isSigned,
+      'groupKey': normalizedGroup,
+      'language': lang.isNotEmpty ? lang : 'Magyar',
+      'isSigned': isSigned,
+      'isOnWaitingList': isWaiting,
+      'requirementNote': rc['signinRequirementText']?.toString() ?? rc['note']?.toString(),
+      'extraSlots': extraSlots,
+    };
+  }
+
+  /// Egy konkrét tantárgy összes választható kurzusának és idősávjának betöltése (on-demand kattintásra).
+  static Future<List<Map<String, dynamic>>?> fetchSubjectCoursesRaw({
+    required String subjectCode,
+    required String neptunSubjectId,
+    required String termGuid,
+    String curriculumTemplateId = '',
+    String curriculumTemplateLineId = '',
+  }) async {
+    if (storage.DataCache.getIsDemoAccount() ?? false) return null;
+    if (storage.DataCache.getHasICSFile() ?? false) return null;
+    if (!storage.DataCache.getIsModernApi()) return null;
+    if (neptunSubjectId.isEmpty) return null;
+
+    try {
+      var token = await Generic.getSafeAccessToken();
+      if (token.isEmpty) token = storage.DataCache.getAccessToken() ?? '';
+      final baseUrl = storage.DataCache.getInstituteUrl() ?? '';
+      if (token.isEmpty || baseUrl.isEmpty) return null;
+
+      final qp = <String, String>{
+        'subjectId': neptunSubjectId,
+        if (termGuid.isNotEmpty) 'termId': termGuid,
+        if (curriculumTemplateId.isNotEmpty) 'curriculumTemplateId': curriculumTemplateId,
+        if (curriculumTemplateLineId.isNotEmpty) 'curriculumTemplateLineId': curriculumTemplateLineId,
+      };
+      final uri = Uri.parse('$baseUrl/api/SubjectApplication/GetSubjectsCourses').replace(queryParameters: qp);
+      final res = await _APIRequest.getRequest(uri, bearerToken: token);
+      final decoded = conv.jsonDecode(res);
+      if (decoded is Map && decoded['data'] is List) {
+        final subjectKey = subjectCode.trim().toUpperCase();
+        final list = <Map<String, dynamic>>[];
+        for (final raw in (decoded['data'] as List)) {
+          if (raw is! Map) continue;
+          list.add(_parseCourseDetailMap(
+            Map<String, dynamic>.from(raw),
+            subjectKey: subjectKey,
+          ));
+        }
+        return list;
+      }
+    } catch (e) {
+      debug.log('fetchSubjectCoursesRaw error: $e');
+    }
+    return null;
+  }
+
+  /// Frissíti egy tantárgy kurzusait a helyi titkosított katalógus cache-ben is.
+  static Future<void> persistSubjectCoursesToCache(String subjectKeyOrId, List<Map<String, dynamic>> courses) async {
+    final raw = storage.DataCache.getCachedRegCatalogRaw();
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final decoded = conv.jsonDecode(raw);
+      if (decoded is Map && decoded['subjects'] is List) {
+        final subjects = List<dynamic>.from(decoded['subjects'] as List);
+        bool updated = false;
+        for (int i = 0; i < subjects.length; i++) {
+          if (subjects[i] is! Map) continue;
+          final map = Map<String, dynamic>.from(subjects[i] as Map);
+          if (map['id'] == subjectKeyOrId ||
+              map['code']?.toString().toUpperCase() == subjectKeyOrId.toUpperCase()) {
+            final signedCodes = <String>{};
+            if (map['courses'] is List) {
+              for (final existingC in (map['courses'] as List)) {
+                if (existingC is Map && existingC['isSigned'] == true) {
+                  signedCodes.add((existingC['code'] ?? '').toString().toUpperCase());
+                }
+              }
+            }
+            final mergedCourses = courses.map((c) {
+              final codeUpper = (c['code'] ?? '').toString().toUpperCase();
+              if (signedCodes.contains(codeUpper)) {
+                return {...c, 'isSigned': true, 'isAlternate': false};
+              }
+              return c;
+            }).toList();
+            map['courses'] = mergedCourses;
+            map['coursesLoaded'] = true;
+            subjects[i] = map;
+            updated = true;
+            break;
+          }
+        }
+        if (updated) {
+          decoded['subjects'] = subjects;
+          await storage.DataCache.setCachedRegCatalogRaw(conv.jsonEncode(decoded));
+        }
+      }
+    } catch (_) {}
+  }
+
+  static Future<SubjectRegistrationCatalogResult?> fetchPlannerCatalog({
+    String? termId,
+    bool manual = false,
+  }) async {
+    if (storage.DataCache.getIsDemoAccount() ?? false) return null;
+    if (storage.DataCache.getHasICSFile() ?? false) return null;
+
+    final activeTermId = termId ?? storage.DataCache.getSelectedTermId() ?? '';
+    await storage.DataCache.checkAndRefreshNetwork();
+    final hasNet = storage.DataCache.getHasNetwork();
+    final cached = getCachedCatalog(termId: activeTermId);
+    if (!hasNet) return cached;
+
+    if (!storage.DataCache.getIsModernApi()) {
+      // Régi API fallback: legalább a valódi felvett tantárgyakat + órarendet betöltjük demo adatok nélkül
+      try {
+        final legacySubjects = await MarkbookRequest.getMarkbookSubjects(termId: activeTermId);
+        if (legacySubjects != null && legacySubjects.isNotEmpty) {
+          final rawList = legacySubjects.map((s) {
+            final isFail = !s.completed && (s.grade == 1 || s.failState == 1);
+            return <String, dynamic>{
+              'id': 'legacy_${s.id}_${s.name.hashCode}',
+              'code': s.id > 0 ? '${s.id}' : s.name.substring(0, min(8, s.name.length)).toUpperCase(),
+              'name': s.name,
+              'credits': s.credit,
+              'semester': 1,
+              'requirementType': 'Neptun tárgy',
+              'subjectType': 'Kötelező törzsanyag',
+              'isRequired': true,
+              'isRegistered': true,
+              'isCompleted': s.completed,
+              'hasFailedBefore': isFail,
+              'grade': s.grade > 0 ? s.grade : null,
+              'statusLabel': s.completed
+                  ? 'Teljesített${s.grade > 0 ? ' (${s.grade})' : ''}'
+                  : (isFail ? 'Sikertelen' : 'Felvéve'),
+              'courses': <Map<String, dynamic>>[],
+              'coursesLoaded': false,
+              'isExplicitSemester': false,
+            };
+          }).toList();
+          final regCr = legacySubjects.fold<int>(0, (sum, s) => sum + s.credit);
+          final compCr = legacySubjects.where((s) => s.completed).fold<int>(0, (sum, s) => sum + s.credit);
+          final meta = {
+            'termGuid': activeTermId,
+            'termName': storage.DataCache.getSelectedTermName() ?? '',
+            'termDataStatus': 'Aktív',
+            'registeredSubjectCount': rawList.length,
+            'registeredCreditSum': regCr,
+            'completedTermCredits': compCr,
+            'syncTimeMs': DateTime.now().millisecondsSinceEpoch,
+          };
+          const label = 'Neptun adatok (Régi API)';
+          await storage.DataCache.setCachedRegCatalogRaw(conv.jsonEncode({
+            'schemaVersion': _catalogSchemaVersion,
+            'termId': activeTermId,
+            'currentSemester': 1,
+            'maxSemester': 6,
+            'isLive': true,
+            'sourceLabel': label,
+            'activeTermMeta': meta,
+            'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
+            'subjects': rawList,
+          }));
+          return SubjectRegistrationCatalogResult(
+            rawSubjects: rawList,
+            estimatedCurrentSemester: 1,
+            maxCurriculumSemester: 6,
+            isLiveNeptunData: true,
+            sourceLabel: label,
+            activeTermMeta: meta,
+          );
+        }
+      } catch (_) {}
+      return cached;
+    }
+
+    try {
+      var token = await Generic.getSafeAccessToken();
+      if (token.isEmpty) {
+        token = storage.DataCache.getAccessToken() ?? '';
+      }
+      final baseUrl = storage.DataCache.getInstituteUrl() ?? '';
+      if (token.isEmpty || baseUrl.isEmpty) return cached;
+
+      // 1. Párhuzamos metaadat lekérések (félévek, státusz, kreditek, mintatanterv sablonok, friss jegyek)
+      Future<dynamic> fetchJson(String path) async {
+        try {
+          final raw = await _APIRequest.getRequest(Uri.parse('$baseUrl$path'), bearerToken: token);
+          return conv.jsonDecode(raw);
+        } catch (_) {
+          return null;
+        }
+      }
+
+      final metaResults = await Future.wait([
+        TermsRequest.getTerms(),
+        fetchJson('/api/TakenSubjects/Terms'),
+        fetchJson('/api/SubjectApplication/Terms'),
+        fetchJson('/api/dashboard/actualterm'),
+        MarkbookRequest.getCreditProgress(),
+        fetchJson('/api/Advancement/GetStudentCurriculumTemplates'),
+        fetchJson('/api/Dashboard/GetListOfTopItemsFromIndexLineEntry'),
+      ]);
+
+      final List<Term> terms = metaResults[0] as List<Term>;
+      final takenTermsJson = metaResults[1];
+      final appTermsJson = metaResults[2];
+      final actualTermJson = metaResults[3];
+      final creditProgress = metaResults[4] as CreditProgressModel?;
+      final templatesJson = metaResults[5];
+      final indexTopJson = metaResults[6];
+
+      final actualData = (actualTermJson is Map && actualTermJson['data'] is Map)
+          ? Map<String, dynamic>.from(actualTermJson['data'] as Map)
+          : <String, dynamic>{};
+
+      String activeTermName = storage.DataCache.getSelectedTermName() ??
+          actualData['term']?.toString() ??
+          '';
+      String effectiveTermGuid = '';
+
+      if (activeTermId.isNotEmpty) {
+        for (final t in terms) {
+          if (t.id == activeTermId || t.termName == activeTermId || t.termName == activeTermName) {
+            effectiveTermGuid = t.id;
+            activeTermName = t.termName;
+            break;
+          }
+        }
+        if (effectiveTermGuid.isEmpty && activeTermGuidLooksLikeUuid(activeTermId)) {
+          effectiveTermGuid = activeTermId;
+        }
+      }
+      if (effectiveTermGuid.isEmpty && terms.isNotEmpty) {
+        // Előnyben részesítjük az actualterm nevét vagy az utolsó félévet
+        final actTermText = actualData['term']?.toString() ?? '';
+        final matched = terms.where((t) => actTermText.isNotEmpty && t.termName == actTermText);
+        final pick = matched.isNotEmpty ? matched.first : terms.last;
+        effectiveTermGuid = pick.id;
+        activeTermName = pick.termName;
+      }
+
+      // Numerikus termId és kredit adatok kinyerése a TakenSubjects/Terms & SubjectApplication/Terms végpontokból
+      final List<Map<String, dynamic>> takenTermsList = (takenTermsJson is Map && takenTermsJson['data'] is List)
+          ? (takenTermsJson['data'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+          : <Map<String, dynamic>>[];
+
+      int? apiTermCreditSum;
+      int apiTermCompletedCredit = 0;
+      bool apiTermIsClosed = false;
+      for (final tt in takenTermsList) {
+        final val = tt['value']?.toString() ?? '';
+        final txt = tt['text']?.toString() ?? '';
+        if (val == effectiveTermGuid || (activeTermName.isNotEmpty && txt == activeTermName)) {
+          if (effectiveTermGuid.isEmpty) effectiveTermGuid = val;
+          if (activeTermName.isEmpty) activeTermName = txt;
+          apiTermCreditSum = (tt['creditSum'] as num?)?.toInt();
+          apiTermCompletedCredit = (tt['completedCredit'] as num?)?.toInt() ?? 0;
+          apiTermIsClosed = tt['isClosed'] == true;
+          break;
+        }
+      }
+
+      int? numericTermId;
+      final List<Map<String, dynamic>> appTermsList = (appTermsJson is Map && appTermsJson['data'] is List)
+          ? (appTermsJson['data'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+          : <Map<String, dynamic>>[];
+      for (final at in appTermsList) {
+        final txt = at['text']?.toString() ?? '';
+        if ((activeTermName.isNotEmpty && txt == activeTermName) || (activeTermName.isEmpty && at['isActualTerm'] == true)) {
+          numericTermId = (at['value'] as num?)?.toInt() ?? int.tryParse(at['value']?.toString() ?? '');
+          apiTermCreditSum ??= (at['creditSum'] as num?)?.toInt();
+          if (activeTermName.isEmpty) activeTermName = txt;
+          break;
+        }
+      }
+      if (numericTermId == null && (actualData['term']?.toString() == activeTermName || activeTermName.isEmpty)) {
+        numericTermId = (actualData['termId'] as num?)?.toInt();
+      }
+
+      // Sablon ID-k összegyűjtése mintatantervhez
+      final templateIds = <String>{};
+      int? templateMaxTerm;
+      if (templatesJson is Map && templatesJson['data'] is List) {
+        for (final tm in (templatesJson['data'] as List)) {
+          if (tm is! Map) continue;
+          final tid = tm['curriculumTemplateId']?.toString() ?? '';
+          if (tid.isNotEmpty) templateIds.add(tid);
+          final td = tm['termData'];
+          if (td is Map) {
+            final maxT = (td['maxTermNumber'] as num?)?.toInt();
+            if (maxT != null && (templateMaxTerm == null || maxT > templateMaxTerm)) {
+              templateMaxTerm = maxT;
+            }
+          }
+        }
+      }
+      if (templateIds.isEmpty && numericTermId != null) {
+        final curListJson = await fetchJson('/api/SubjectApplication/Curriculum?subjectType=1&termId=$numericTermId');
+        if (curListJson is Map && curListJson['data'] is List) {
+          for (final item in (curListJson['data'] as List)) {
+            if (item is Map && item['value'] != null) {
+              templateIds.add(item['value'].toString());
+            }
+          }
+        }
+      }
+
+      // 2. Előző cache-ből részletes már letöltött kurzusok átmentése (ha korábban kinyitotta a user)
+      final Map<String, List<Map<String, dynamic>>> prevDetailedCourses = {};
+      if (cached != null) {
+        for (final s in cached.rawSubjects) {
+          if (s['coursesLoaded'] == true && s['courses'] is List && (s['courses'] as List).isNotEmpty) {
+            final k = (s['code'] ?? s['name'] ?? '').toString().trim().toUpperCase();
+            if (k.isNotEmpty) {
+              prevDetailedCourses[k] = (s['courses'] as List)
+                  .whereType<Map>()
+                  .map((e) => Map<String, dynamic>.from(e))
+                  .toList();
+            }
+          }
+        }
+      }
+
+      // 3. Helyi naptár cache órák (fallback idősávhoz ha nincs timeTableInformation)
+      final Map<String, List<Map<String, dynamic>>> timetableBySubject = {};
+      try {
+        for (final wOffset in const [1, 0, 2]) {
+          final weekCache = storage.DataCache.getWeekCalendarCache(wOffset, termId: activeTermId);
+          if (weekCache != null && weekCache['entries'] is List) {
+            for (final rawEntry in (weekCache['entries'] as List)) {
+              if (rawEntry == null) continue;
+              final entry = CalendarEntry('0', '0', 'NULL', 'NULL', false).fillWithExisting(rawEntry.toString());
+              if (entry.isExam || entry.isTask) continue;
+              final day = _weekdayFromEpoch(entry.startEpoch);
+              if (day == null) continue;
+              final st = DateTime.fromMillisecondsSinceEpoch(entry.startEpoch);
+              final en = DateTime.fromMillisecondsSinceEpoch(entry.endEpoch);
+              final key = (entry.subjectCode.isNotEmpty && entry.subjectCode != '-')
+                  ? entry.subjectCode.toUpperCase()
+                  : entry.title.toUpperCase();
+              final cId = 'cal_${key}_${entry.classInstanceId ?? '${day}_${st.hour}_${st.minute}'}';
+              final list = timetableBySubject.putIfAbsent(key, () => []);
+              if (!list.any((x) => x['day'] == day && x['startH'] == st.hour && x['startM'] == st.minute)) {
+                list.add({
+                  'id': cId,
+                  'code': entry.subjectCode.isNotEmpty ? entry.subjectCode : 'KURZUS',
+                  'type': (entry.courseType != null && entry.courseType!.isNotEmpty) ? entry.courseType! : 'Óra',
+                  'day': day,
+                  'startH': st.hour,
+                  'startM': st.minute,
+                  'endH': en.hour,
+                  'endM': en.minute,
+                  'room': entry.location.isNotEmpty ? entry.location : 'Nincs terem',
+                  'tutor': entry.teacher.isNotEmpty ? entry.teacher : 'Neptun oktató',
+                  'slots': 'Felvéve',
+                  'isMandatory': true,
+                  'isAlternate': false,
+                  'groupKey': 'g_${(entry.courseType ?? 'ora').toLowerCase()}',
+                  'isSigned': true,
+                });
+              }
+            }
+          }
+        }
+      } catch (_) {}
+
+      final Map<String, Map<String, dynamic>> mergedSubjects = {};
+
+      Map<String, dynamic> ensureSubject({
+        required String code,
+        required String name,
+      }) {
+        final key = (code.isNotEmpty ? code : name).trim().toUpperCase();
+        return mergedSubjects.putIfAbsent(key, () => <String, dynamic>{
+          'id': 'live_sub_$key',
+          'code': code.isNotEmpty ? code : key,
+          'name': name.isNotEmpty ? name : code,
+          'credits': 0,
+          'semester': 1,
+          'requirementType': 'Évközi jegy',
+          'subjectType': 'Kötelező törzsanyag',
+          'isRequired': true,
+          'isRegistered': false,
+          'isCompleted': false,
+          'hasFailedBefore': false,
+          'prerequisites': <String>[],
+          'arePrerequisitesMet': true,
+          'courses': <Map<String, dynamic>>[],
+          'neptunSubjectId': '',
+          'neptunTermId': effectiveTermGuid,
+          'curriculumTemplateId': '',
+          'curriculumTemplateLineId': '',
+          'curriculumTemplateName': '',
+          'isInProgress': false,
+          'isWaiting': false,
+          'timesTaken': 1,
+          'grade': null,
+          'statusLabel': '',
+          'statusReasons': <String>[],
+          'coursesLoaded': false,
+          'isExplicitSemester': false,
+        });
+      }
+
+      void mergeCoursesInto(Map<String, dynamic> target, List<Map<String, dynamic>> incoming) {
+        final existing = List<Map<String, dynamic>>.from(target['courses'] as List);
+        for (final c in incoming) {
+          final cId = c['id']?.toString() ?? '';
+          final cCode = (c['code'] ?? '').toString().trim().toUpperCase();
+          final idx = existing.indexWhere((e) =>
+              (cId.isNotEmpty && e['id'] == cId) ||
+              (cCode.isNotEmpty && (e['code'] ?? '').toString().trim().toUpperCase() == cCode));
+          if (idx >= 0) {
+            final prev = existing[idx];
+            final hasTimeNew = (c['day'] as int? ?? -1) >= 0;
+            final hasTimePrev = (prev['day'] as int? ?? -1) >= 0;
+            final merged = Map<String, dynamic>.from(hasTimeNew || !hasTimePrev ? c : prev);
+            merged['isSigned'] = prev['isSigned'] == true || c['isSigned'] == true;
+            if (merged['isSigned'] == true) merged['isAlternate'] = false;
+            existing[idx] = merged;
+          } else {
+            existing.add(c);
+          }
+        }
+        target['courses'] = existing;
+      }
+
+      // 4. Aktív félévi adatok párhuzamos lekérése (LIMIT NÉLKÜL, teljes lapozással!)
+      Future<List<Map<String, dynamic>>> fetchRegisteredCourses() async {
+        if (effectiveTermGuid.isEmpty) return [];
+        final url = Uri.parse(
+          '$baseUrl/api/RegisteredCourses/GetRegisteredCourses?request.termId=$effectiveTermGuid&sortAndPage.subjectName=asc',
+        );
+        try {
+          final res = await _APIRequest.getRequest(url, bearerToken: token);
+          final dec = conv.jsonDecode(res);
+          if (dec is Map && dec['data'] is List) {
+            return (dec['data'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+          }
+        } catch (_) {}
+        return [];
+      }
+
+      Future<List<Map<String, dynamic>>> fetchActiveTakenSubjects() async {
+        if (effectiveTermGuid.isEmpty) return [];
+        final paged = await _APIRequest.fetchAllPagedData(
+          '$baseUrl/api/TakenSubjects?request.termId=$effectiveTermGuid&sortAndPage.subjectName=asc',
+          bearerToken: token,
+          pageSize: 50,
+          itemKeyBuilder: (m) => '${m['indexLineId'] ?? ''}|${m['subjectCode'] ?? ''}',
+        );
+        if (paged.items.isNotEmpty) return paged.items;
+        // Fallback Advancement végpontra
+        final fb = await fetchJson('/api/Advancement/GetStudentTakenSubjectsByTerm?termId=$effectiveTermGuid');
+        if (fb is Map && fb['data'] is List) {
+          return (fb['data'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+        }
+        return [];
+      }
+
+      Future<List<Map<String, dynamic>>> fetchSchedulableAll({required bool completedOnly}) async {
+        final termParam = numericTermId != null ? '&request.termId=$numericTermId' : '';
+        final url =
+            '$baseUrl/api/SubjectApplication/SchedulableSubjects?request.hasCompletedSubjects=$completedOnly&request.subjectType=1$termParam&request.hasRegisteredSubjects=true&request.hasScheduledSubjects=false&sortAndPage.credit=desc';
+        final paged = await _APIRequest.fetchAllPagedData(
+          url,
+          bearerToken: token,
+          pageSize: 50,
+          itemKeyBuilder: (m) => '${m['id'] ?? ''}|${m['code'] ?? ''}|${m['curriculumTemplateLineId'] ?? ''}',
+        );
+        return paged.items;
+      }
+
+      Future<List<Map<String, dynamic>>> fetchAllAdvancements() async {
+        final allData = <Map<String, dynamic>>[];
+        for (final tmplId in templateIds) {
+          final j = await fetchJson(
+            '/api/Curriculum/GetStudentHierarchicalAdvancements?request.curriculumTemplateId=$tmplId&sortModel.name=asc',
+          );
+          if (j is Map && j['data'] is Map) {
+            allData.add(Map<String, dynamic>.from(j['data'] as Map));
+          }
+        }
+        return allData;
+      }
+
+      // Korábbi lezárt / átviteli félévek lekérése (teljesített / elbukott tárgyak felismeréséhez!)
+      Future<List<({bool isZeroTerm, bool isClosed, bool termAllCompleted, String termText, List<Map<String, dynamic>> items})>> fetchPastTerms() async {
+        final out = <({bool isZeroTerm, bool isClosed, bool termAllCompleted, String termText, List<Map<String, dynamic>> items})>[];
+        final futures = <Future<void>>[];
+        for (final tt in takenTermsList) {
+          final tGuid = tt['value']?.toString() ?? '';
+          final tText = tt['text']?.toString() ?? '';
+          if (tGuid.isEmpty || tGuid == effectiveTermGuid) continue;
+          final isZero = tText.toLowerCase().contains('0. félév');
+          final isClosed = tt['isClosed'] == true;
+          final cSum = (tt['creditSum'] as num?)?.toInt() ?? 0;
+          final cComp = (tt['completedCredit'] as num?)?.toInt() ?? 0;
+          final allDone = isZero && cSum > 0 && cComp >= cSum;
+          futures.add(() async {
+            final paged = await _APIRequest.fetchAllPagedData(
+              '$baseUrl/api/TakenSubjects?request.termId=$tGuid&sortAndPage.subjectName=asc',
+              bearerToken: token,
+              pageSize: 50,
+              itemKeyBuilder: (m) => '${m['indexLineId'] ?? ''}|${m['subjectCode'] ?? ''}',
+            );
+            if (paged.items.isNotEmpty) {
+              out.add((
+                isZeroTerm: isZero,
+                isClosed: isClosed,
+                termAllCompleted: allDone,
+                termText: tText,
+                items: paged.items,
+              ));
+            }
+          }());
+        }
+        await Future.wait(futures);
+        return out;
+      }
+
+      final dataBatches = await Future.wait([
+        fetchRegisteredCourses(),
+        fetchActiveTakenSubjects(),
+        fetchSchedulableAll(completedOnly: false),
+        fetchAllAdvancements(),
+        fetchPastTerms(),
+      ]);
+
+      final regCoursesRaw = dataBatches[0] as List<Map<String, dynamic>>;
+      final activeTakenRaw = dataBatches[1] as List<Map<String, dynamic>>;
+      final schedulableRaw = dataBatches[2] as List<Map<String, dynamic>>;
+      final advancementsRaw = dataBatches[3] as List<Map<String, dynamic>>;
+      final pastTermsRaw = dataBatches[4] as List<({bool isZeroTerm, bool isClosed, bool termAllCompleted, String termText, List<Map<String, dynamic>> items})>;
+
+      // Ha nincs GetStudentHierarchicalAdvancements (pl. Óbudain ez más modul), töltsük le a SchedulableSubjects teljesített tárgyait is
+      List<Map<String, dynamic>> schedulableCompletedRaw = const [];
+      if (advancementsRaw.isEmpty) {
+        schedulableCompletedRaw = await fetchSchedulableAll(completedOnly: true);
+      }
+
+      // A) Mintatanterv (GetStudentHierarchicalAdvancements) feldolgozása
+      void ingestAdvancementSubjects(List<dynamic> items, {String fallbackSignupType = 'Kötelező'}) {
+        for (final raw in items) {
+          if (raw is! Map) continue;
+          final item = Map<String, dynamic>.from(raw);
+          final code = (item['code'] ?? item['subjectCode'] ?? '').toString().trim();
+          final name = (item['name'] ?? item['subjectName'] ?? code).toString().trim();
+          if (name.isEmpty) continue;
+          final target = ensureSubject(code: code, name: name);
+          final cr = (item['credit'] as num?)?.toInt() ?? 0;
+          if (cr > ((target['credits'] as int?) ?? 0)) target['credits'] = cr;
+          final recTerm = (item['recommendedTerm'] as num?)?.toInt();
+          if (recTerm != null && recTerm > 0) {
+            target['semester'] = recTerm;
+            target['isExplicitSemester'] = true;
+          }
+          if ((item['requirement'] ?? '').toString().isNotEmpty) {
+            target['requirementType'] = item['requirement'].toString();
+          }
+          final signup = (item['signupType'] ?? fallbackSignupType).toString();
+          target['subjectType'] = _normalizeSubjectTypeLabel(signup);
+          target['isRequired'] = _isSubjectRequiredFromTypeStr(signup);
+          if ((item['subjectId'] ?? '').toString().isNotEmpty &&
+              (target['neptunSubjectId']?.toString().isEmpty ?? true)) {
+            target['neptunSubjectId'] = item['subjectId'].toString();
+          }
+          if ((item['curriculumTemplateLineId'] ?? '').toString().isNotEmpty &&
+              (target['curriculumTemplateLineId']?.toString().isEmpty ?? true)) {
+            target['curriculumTemplateLineId'] = item['curriculumTemplateLineId'].toString();
+          }
+          final st = _extractStatusFromItem(item);
+          if (st.isCompleted) target['isCompleted'] = true;
+          if (st.hasFailed) target['hasFailedBefore'] = true;
+          if (item['curriculumStatuses'] is Map &&
+              (item['curriculumStatuses'] as Map)['isTakenInCurrentSemester'] == true) {
+            target['isRegistered'] = true;
+          }
+          if (st.statusLabel.isNotEmpty && (target['statusLabel']?.toString().isEmpty ?? true)) {
+            target['statusLabel'] = st.statusLabel;
+          }
+        }
+      }
+
+      void walkAdvancementGroup(Map<String, dynamic> group) {
+        final groupName = (group['name'] ?? group['signupType'] ?? 'Kötelezően választható').toString();
+        for (final key in const ['subjects', 'mandatorySubjects', 'curriculumSubjects', 'items']) {
+          if (group[key] is List) {
+            ingestAdvancementSubjects(group[key] as List, fallbackSignupType: groupName);
+          }
+        }
+        for (final childKey in const ['hierarchicalCurriculumSubjectGroupModels', 'childGroups', 'groups']) {
+          if (group[childKey] is List) {
+            for (final ch in (group[childKey] as List)) {
+              if (ch is Map) walkAdvancementGroup(Map<String, dynamic>.from(ch));
+            }
+          }
+        }
+      }
+
+      for (final adv in advancementsRaw) {
+        if (adv['mandatorySubjects'] is List) {
+          ingestAdvancementSubjects(adv['mandatorySubjects'] as List, fallbackSignupType: 'Kötelező');
+        }
+        if (adv['hierarchicalCurriculumSubjectGroupModels'] is List) {
+          for (final g in (adv['hierarchicalCurriculumSubjectGroupModels'] as List)) {
+            if (g is Map) walkAdvancementGroup(Map<String, dynamic>.from(g));
+          }
+        }
+      }
+
+      // B) Korábbi félévek eredményei (Teljesített / Bukott / Átvitt tárgyak)
+      for (final past in pastTermsRaw) {
+        for (final item in past.items) {
+          final code = (item['subjectCode'] ?? item['code'] ?? '').toString().trim();
+          final name = (item['subjectName'] ?? item['name'] ?? code).toString().trim();
+          if (name.isEmpty) continue;
+          final key = (code.isNotEmpty ? code : name).toUpperCase();
+          final existing = mergedSubjects[key];
+          final st = _extractStatusFromItem(
+            item,
+            closedPastTerm: !past.isZeroTerm && past.isClosed,
+          );
+          final bool completedHere = past.termAllCompleted || st.isCompleted;
+          if (existing != null) {
+            final cr = (item['subjectCredit'] as num?)?.toInt() ?? 0;
+            if (cr > ((existing['credits'] as int?) ?? 0)) existing['credits'] = cr;
+            if (completedHere) existing['isCompleted'] = true;
+            if (!completedHere && st.hasFailed) existing['hasFailedBefore'] = true;
+            if (st.grade != null && (existing['grade'] == null || (st.grade! > (existing['grade'] as int)))) {
+              existing['grade'] = st.grade;
+            }
+            if ((existing['statusReasons'] as List).isEmpty && !completedHere && st.hasFailed) {
+              existing['statusReasons'] = ['Korábban nem teljesített (${past.termText})'];
+            }
+          } else if (completedHere || st.hasFailed) {
+            // Korábbi félévben teljesített vagy elbukott tárgy is látszódjon (Teljesített / Elmaradt)
+            final target = ensureSubject(code: code, name: name);
+            target['credits'] = (item['subjectCredit'] as num?)?.toInt() ?? 0;
+            target['requirementType'] = item['requirementType']?.toString() ?? 'Vizsga';
+            if (completedHere) {
+              target['isCompleted'] = true;
+              target['statusLabel'] = st.statusLabel.isNotEmpty
+                  ? st.statusLabel
+                  : 'Teljesített (${past.termText})';
+            } else if (!past.isZeroTerm) {
+              target['hasFailedBefore'] = true;
+              target['statusLabel'] = st.statusLabel.isNotEmpty ? st.statusLabel : 'Korábban nem teljesített';
+              target['statusReasons'] = ['Korábbi félév (${past.termText}): ${target['statusLabel']}'];
+            }
+          }
+        }
+      }
+
+      // C) SchedulableSubjects feldolgozása (valódi szemeszterekkel, templateId-kkal!)
+      void ingestSchedulableList(List<Map<String, dynamic>> list, {bool forceCompleted = false}) {
+        for (final item in list) {
+          final code = (item['code'] ?? item['subjectCode'] ?? '').toString().trim();
+          final name = (item['title'] ?? item['subjectName'] ?? item['name'] ?? code).toString().trim();
+          if (name.isEmpty) continue;
+          final target = ensureSubject(code: code, name: name);
+
+          final cr = (item['credit'] as num?)?.toInt() ?? (item['subjectCredit'] as num?)?.toInt() ?? 0;
+          if (cr > ((target['credits'] as int?) ?? 0)) target['credits'] = cr;
+
+          final sem = (item['semester'] as num?)?.toInt() ?? (item['recommendedTerm'] as num?)?.toInt();
+          if (sem != null && sem > 0) {
+            target['semester'] = sem;
+            target['isExplicitSemester'] = true;
+          }
+
+          if ((item['requirementType'] ?? '').toString().isNotEmpty) {
+            target['requirementType'] = item['requirementType'].toString();
+          }
+
+          final rawType = (item['type'] ?? item['subjectGroup'] ?? '').toString();
+          if (rawType.isNotEmpty) {
+            target['subjectType'] = _normalizeSubjectTypeLabel(rawType);
+            target['isRequired'] = _isSubjectRequiredFromTypeStr(rawType);
+          }
+
+          if ((item['id'] ?? '').toString().isNotEmpty) target['neptunSubjectId'] = item['id'].toString();
+          if ((item['termId'] ?? '').toString().isNotEmpty) target['neptunTermId'] = item['termId'].toString();
+          if ((item['curriculumTemplateId'] ?? '').toString().isNotEmpty) {
+            target['curriculumTemplateId'] = item['curriculumTemplateId'].toString();
+          }
+          if ((item['curriculumTemplateLineId'] ?? '').toString().isNotEmpty) {
+            target['curriculumTemplateLineId'] = item['curriculumTemplateLineId'].toString();
+          }
+          if ((item['curriculumTemplateName'] ?? '').toString().isNotEmpty) {
+            target['curriculumTemplateName'] = item['curriculumTemplateName'].toString();
+          }
+
+          if (item['isRegistered'] == true) target['isRegistered'] = true;
+          if (item['isInProgress'] == true) target['isInProgress'] = true;
+          if (item['isWaiting'] == true) target['isWaiting'] = true;
+
+          final st = _extractStatusFromItem(item);
+          if (forceCompleted || st.isCompleted) target['isCompleted'] = true;
+          if (st.hasFailed && target['isCompleted'] != true) target['hasFailedBefore'] = true;
+          if (st.grade != null) target['grade'] = st.grade;
+          if (st.statusLabel.isNotEmpty) target['statusLabel'] = st.statusLabel;
+          if (st.reasons.isNotEmpty) {
+            target['statusReasons'] = {...(target['statusReasons'] as List).map((e) => e.toString()), ...st.reasons}.toList();
+          }
+        }
+      }
+
+      ingestSchedulableList(schedulableRaw);
+      if (schedulableCompletedRaw.isNotEmpty) {
+        ingestSchedulableList(schedulableCompletedRaw, forceCompleted: true);
+      }
+
+      // D) Aktív félévben felvett tárgyak (TakenSubjects - ÖSSZES tárgy, pl. mind a 12!)
+      for (final item in activeTakenRaw) {
+        final code = (item['subjectCode'] ?? item['code'] ?? '').toString().trim();
+        final name = (item['subjectName'] ?? item['name'] ?? code).toString().trim();
+        if (name.isEmpty) continue;
+        final target = ensureSubject(code: code, name: name);
+        target['isRegistered'] = true;
+
+        final cr = (item['subjectCredit'] as num?)?.toInt() ?? (item['credit'] as num?)?.toInt() ?? 0;
+        if (cr > ((target['credits'] as int?) ?? 0)) target['credits'] = cr;
+        if ((item['requirementType'] ?? '').toString().isNotEmpty) {
+          target['requirementType'] = item['requirementType'].toString();
+        }
+        if ((item['subjectId'] ?? '').toString().isNotEmpty &&
+            (target['neptunSubjectId']?.toString().isEmpty ?? true)) {
+          target['neptunSubjectId'] = item['subjectId'].toString();
+        }
+        if ((item['termId'] ?? '').toString().isNotEmpty) {
+          target['neptunTermId'] = item['termId'].toString();
+        }
+        final times = (item['numberOfTimesTakingSubject'] as num?)?.toInt() ?? 1;
+        target['timesTaken'] = max(times, (target['timesTaken'] as int?) ?? 1);
+        final st = _extractStatusFromItem(item);
+        if (st.isCompleted) target['isCompleted'] = true;
+        if (st.hasFailed && target['isCompleted'] != true) target['hasFailedBefore'] = true;
+        if (st.grade != null) target['grade'] = st.grade;
+        if (st.statusLabel.isNotEmpty) {
+          target['statusLabel'] = st.statusLabel;
+        } else if ((target['statusLabel']?.toString().isEmpty ?? true)) {
+          target['statusLabel'] = times > 1 ? 'Felvéve ($times. felvétel)' : 'Felvéve (Aktív)';
+        }
+        if (st.reasons.isNotEmpty) {
+          target['statusReasons'] = {...(target['statusReasons'] as List).map((e) => e.toString()), ...st.reasons}.toList();
+        }
+      }
+
+      // E) Aktív félév felvett kurzusai (RegisteredCourses/GetRegisteredCourses - pontos órarend & courseId!)
+      for (final rc in regCoursesRaw) {
+        final code = (rc['subjectCode'] ?? rc['code'] ?? '').toString().trim();
+        final name = (rc['subjectName'] ?? rc['name'] ?? code).toString().trim();
+        if (name.isEmpty) continue;
+        final key = (code.isNotEmpty ? code : name).toUpperCase();
+        final target = ensureSubject(code: code, name: name);
+        target['isRegistered'] = true;
+        if ((rc['subjectId'] ?? '').toString().isNotEmpty &&
+            (target['neptunSubjectId']?.toString().isEmpty ?? true)) {
+          target['neptunSubjectId'] = rc['subjectId'].toString();
+        }
+        final courseMap = _parseCourseDetailMap(
+          rc,
+          subjectKey: key,
+          forceSigned: true,
+        );
+        mergeCoursesInto(target, [courseMap]);
+        final st = _extractStatusFromItem(rc);
+        if (st.isCompleted) target['isCompleted'] = true;
+        if (st.hasFailed && target['isCompleted'] != true) target['hasFailedBefore'] = true;
+      }
+
+      // F) Friss jegyek & Markbook helyi cache összefésülése az aktív félévhez
+      if (indexTopJson is Map && indexTopJson['data'] is List) {
+        for (final row in (indexTopJson['data'] as List)) {
+          if (row is! Map) continue;
+          final rowTermId = row['termId']?.toString() ?? '';
+          final rowTermName = row['termName']?.toString() ?? '';
+          if (rowTermId != effectiveTermGuid && rowTermName != activeTermName) continue;
+          final code = (row['subjectCode'] ?? '').toString().trim().toUpperCase();
+          final sName = (row['subjectName'] ?? '').toString().trim().toUpperCase();
+          final target = mergedSubjects[code] ?? mergedSubjects[sName];
+          if (target != null) {
+            final st = _extractStatusFromItem(Map<String, dynamic>.from(row));
+            if (st.grade != null) target['grade'] = st.grade;
+            if (st.isCompleted) target['isCompleted'] = true;
+            if (st.hasFailed) target['hasFailedBefore'] = true;
+            if (st.statusLabel.isNotEmpty) target['statusLabel'] = st.statusLabel;
+          }
+        }
+      }
+      try {
+        final mbRaw = storage.DataCache.getCachedMarkbookRaw();
+        if (mbRaw != null && mbRaw.isNotEmpty) {
+          final mbDec = conv.jsonDecode(mbRaw);
+          if (mbDec is Map &&
+              (mbDec['termId'] == null || mbDec['termId'] == activeTermId || mbDec['termId'] == effectiveTermGuid) &&
+              mbDec['entries'] is List) {
+            final Map<String, Map<String, dynamic>> byUpperName = {};
+            mergedSubjects.forEach((_, v) {
+              byUpperName[v['name'].toString().trim().toUpperCase()] = v;
+            });
+            for (final entryStr in (mbDec['entries'] as List)) {
+              if (entryStr == null) continue;
+              final mbSubj = Subject(false, 0, 'NULL', 0, 0, 0).fillWithExisting(entryStr.toString());
+              final target = byUpperName[mbSubj.name.trim().toUpperCase()];
+              if (target != null) {
+                if (mbSubj.completed) target['isCompleted'] = true;
+                if (mbSubj.grade > 0) {
+                  target['grade'] = mbSubj.grade;
+                  if (mbSubj.grade == 1) {
+                    target['hasFailedBefore'] = true;
+                    target['statusLabel'] = 'Elégtelen (1)';
+                  } else {
+                    target['isCompleted'] = true;
+                    target['statusLabel'] = 'Jegy: ${mbSubj.grade}';
+                  }
+                } else if (mbSubj.failState == 1) {
+                  target['hasFailedBefore'] = true;
+                  target['statusLabel'] = 'Megtagadva';
+                }
+              }
+            }
+          }
+        }
+      } catch (_) {}
+
+      // G) Korábban letöltött részletes kurzusopciók + órarend fallback
+      mergedSubjects.forEach((key, target) {
+        final prevCourses = prevDetailedCourses[key];
+        if (prevCourses != null && prevCourses.isNotEmpty) {
+          mergeCoursesInto(target, prevCourses);
+          target['coursesLoaded'] = true;
+        }
+        final upperName = target['name'].toString().toUpperCase();
+        final ttFallback = timetableBySubject[key] ?? timetableBySubject[upperName];
+        if (ttFallback != null && ttFallback.isNotEmpty) {
+          final currentCourses = target['courses'] as List;
+          final hasScheduled = currentCourses.any((c) => c is Map && ((c['day'] as int? ?? -1) >= 0));
+          if (!hasScheduled) {
+            mergeCoursesInto(target, ttFallback);
+          }
+        }
+      });
+
+      // H) Valós aktív félév sorszám becslése (registered mandatory subjects mode vs actualterm)
+      int maxSem = templateMaxTerm ?? 1;
+      final semVotes = <int, int>{};
+      for (final target in mergedSubjects.values) {
+        final s = (target['semester'] as int?) ?? 1;
+        if (target['isExplicitSemester'] == true && s > maxSem) maxSem = s;
+        if (target['isRegistered'] == true &&
+            target['isExplicitSemester'] == true &&
+            target['isRequired'] == true &&
+            s > 0) {
+          semVotes[s] = (semVotes[s] ?? 0) + 1;
+        }
+      }
+      int? modeSem;
+      int bestVotes = -1;
+      semVotes.forEach((sem, count) {
+        if (count > bestVotes || (count == bestVotes && (modeSem == null || sem > modeSem!))) {
+          bestVotes = count;
+          modeSem = sem;
+        }
+      });
+
+      final int? resolvedModeSem = modeSem;
+      final int? actualSemRaw = (actualData['semester'] as num?)?.toInt();
+      int estSemester = resolvedModeSem ??
+          actualSemRaw ??
+          (creditProgress != null && creditProgress.requiredCredit > 0
+              ? ((creditProgress.completedCredit / 30.0).floor() + 1)
+              : 1);
+      if (actualSemRaw != null && resolvedModeSem != null && actualSemRaw > resolvedModeSem) {
+        estSemester = actualSemRaw;
+      }
+      if (estSemester > maxSem) maxSem = estSemester;
+      estSemester = estSemester.clamp(1, max(1, maxSem));
+
+      // Nem explicit szemeszterű felvett tárgyakhoz (pl. szabadon választható/testnevelés) rendeljük az estSemester-t
+      for (final target in mergedSubjects.values) {
+        if (target['isExplicitSemester'] != true) {
+          target['semester'] = estSemester;
+        }
+      }
+
+      if (mergedSubjects.isNotEmpty) {
+        final rawList = mergedSubjects.values.toList();
+        final regSubjects = rawList.where((s) => s['isRegistered'] == true).toList();
+        final regCredits = regSubjects.fold<int>(0, (sum, s) => sum + ((s['credits'] as int?) ?? 0));
+        final termDoneCredits = rawList
+            .where((s) => s['isRegistered'] == true && s['isCompleted'] == true)
+            .fold<int>(0, (sum, s) => sum + ((s['credits'] as int?) ?? 0));
+
+        final activeMeta = <String, dynamic>{
+          'termGuid': effectiveTermGuid,
+          'termName': activeTermName,
+          'numericTermId': numericTermId,
+          'termDataStatus': actualData['termDataStatus']?.toString() ?? (apiTermIsClosed ? 'Lezárt' : 'Aktív'),
+          'financialStatus': actualData['financialStatus']?.toString() ?? '',
+          'registeredSubjectCount': regSubjects.length,
+          'registeredCreditSum': regCredits > 0 ? regCredits : (apiTermCreditSum ?? 0),
+          'completedTermCredits': max(apiTermCompletedCredit, termDoneCredits),
+          'overallCompletedCredits': creditProgress?.completedCredit ?? 0,
+          'overallRequiredCredits': creditProgress?.requiredCredit ?? 0,
+          'isClosed': apiTermIsClosed,
+          'syncTimeMs': DateTime.now().millisecondsSinceEpoch,
+        };
+
+        const label = 'Élő Neptun szinkron';
+        await storage.DataCache.setCachedRegCatalogRaw(conv.jsonEncode({
+          'schemaVersion': _catalogSchemaVersion,
+          'termId': activeTermId,
+          'currentSemester': estSemester,
+          'maxSemester': maxSem,
+          'isLive': true,
+          'sourceLabel': label,
+          'activeTermMeta': activeMeta,
+          'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
+          'subjects': rawList,
+        }));
+        return SubjectRegistrationCatalogResult(
+          rawSubjects: rawList,
+          estimatedCurrentSemester: estSemester,
+          maxCurriculumSemester: maxSem,
+          isLiveNeptunData: true,
+          sourceLabel: label,
+          activeTermMeta: activeMeta,
+        );
+      }
+    } catch (e) {
+      debug.log('SubjectRegistrationRequest error: $e');
+    }
+
+    return cached;
+  }
+
+  static bool activeTermGuidLooksLikeUuid(String s) => s.contains('-') && s.length > 20;
+}
+
 /// Per-user static state; cleared on logout and before a new login.
 class APISession {
   static int _generation = 0;
@@ -4674,6 +6308,310 @@ class APISession {
     _generation++;
     clear();
     _APIRequest._isRefreshingToken = false;
+    final c = _APIRequest._refreshCompleter;
+    if (c != null && !c.isCompleted) {
+      c.complete();
+    }
+    _APIRequest._refreshCompleter = null;
     _APIRequest._reloginFailures = 0;
+  }
+}
+
+class OfferedGradeItem {
+  final String id;
+  final String subjectName;
+  final String subjectCode;
+  final String result;
+  final String tutor;
+  final String resultDate;
+  final String term;
+  final int uiDisplayStateType;
+  final List<String> uiDisplayReasons;
+
+  // Optional detail fields merged from GetOfferedGradeDetails
+  final int? offeredGradeStatusEnum; // 59001 = Megajánlott, 59002 = Elfogadva, 59003+ = Elutasítva
+  final String offeredGradeStatus;
+  final bool alreadySignedInToAnExam;
+  final int? resultValue;
+  final bool? passed;
+  final String typeName;
+  final String? examResult;
+
+  const OfferedGradeItem({
+    required this.id,
+    required this.subjectName,
+    required this.subjectCode,
+    required this.result,
+    required this.tutor,
+    required this.resultDate,
+    required this.term,
+    this.uiDisplayStateType = 0,
+    this.uiDisplayReasons = const [],
+    this.offeredGradeStatusEnum,
+    this.offeredGradeStatus = '',
+    this.alreadySignedInToAnExam = false,
+    this.resultValue,
+    this.passed,
+    this.typeName = '',
+    this.examResult,
+  });
+
+  bool get isPending {
+    if (offeredGradeStatusEnum != null) {
+      return offeredGradeStatusEnum == 59001;
+    }
+    final statusLow = offeredGradeStatus.toLowerCase();
+    if (statusLow.contains('elfogad') || statusLow.contains('elutas')) {
+      return false;
+    }
+    return uiDisplayStateType == 0;
+  }
+
+  bool get isAccepted {
+    if (offeredGradeStatusEnum != null) return offeredGradeStatusEnum == 59002;
+    return offeredGradeStatus.toLowerCase().contains('elfogad');
+  }
+
+  bool get isRejected {
+    if (offeredGradeStatusEnum != null) {
+      return offeredGradeStatusEnum != 59001 && offeredGradeStatusEnum != 59002;
+    }
+    return offeredGradeStatus.toLowerCase().contains('elutas');
+  }
+
+  OfferedGradeItem mergeDetails(Map<String, dynamic> details) {
+    return OfferedGradeItem(
+      id: id.isNotEmpty ? id : (details['id']?.toString() ?? ''),
+      subjectName: (details['subjectName']?.toString().isNotEmpty == true)
+          ? details['subjectName'].toString()
+          : subjectName,
+      subjectCode: (details['subjectCode']?.toString().isNotEmpty == true)
+          ? details['subjectCode'].toString()
+          : subjectCode,
+      result: (details['resultName']?.toString().isNotEmpty == true)
+          ? details['resultName'].toString()
+          : result,
+      tutor: (details['tutor']?.toString().isNotEmpty == true)
+          ? details['tutor'].toString()
+          : tutor,
+      resultDate: (details['resultDate']?.toString().isNotEmpty == true)
+          ? details['resultDate'].toString()
+          : resultDate,
+      term: (details['term']?.toString().isNotEmpty == true)
+          ? details['term'].toString()
+          : term,
+      uiDisplayStateType: uiDisplayStateType,
+      uiDisplayReasons: uiDisplayReasons,
+      offeredGradeStatusEnum: (details['offeredGradeStatusEnum'] as num?)?.toInt() ?? offeredGradeStatusEnum,
+      offeredGradeStatus: details['offeredGradeStatus']?.toString() ?? offeredGradeStatus,
+      alreadySignedInToAnExam: details['alreadySignedInToAnExam'] == true,
+      resultValue: (details['resultValue'] as num?)?.toInt() ?? resultValue,
+      passed: details['passed'] as bool? ?? passed,
+      typeName: details['typeName']?.toString() ?? typeName,
+      examResult: details['examResult']?.toString() ?? examResult,
+    );
+  }
+
+  factory OfferedGradeItem.fromJson(Map<String, dynamic> json) {
+    final uiState = json['uiDisplayState'];
+    final int uiType = uiState is Map ? ((uiState['type'] as num?)?.toInt() ?? 0) : ((json['uiDisplayStateType'] as num?)?.toInt() ?? 0);
+    final List<String> reasons = uiState is Map && uiState['reasons'] is List
+        ? (uiState['reasons'] as List).map((e) => e.toString()).toList()
+        : (json['uiDisplayReasons'] is List
+            ? (json['uiDisplayReasons'] as List).map((e) => e.toString()).toList()
+            : const []);
+    return OfferedGradeItem(
+      id: json['id']?.toString() ?? '',
+      subjectName: json['subjectName']?.toString() ?? '',
+      subjectCode: json['subjectCode']?.toString() ?? '',
+      result: (json['result'] ?? json['resultName'] ?? '').toString(),
+      tutor: json['tutor']?.toString() ?? '',
+      resultDate: json['resultDate']?.toString() ?? '',
+      term: json['term']?.toString() ?? '',
+      uiDisplayStateType: uiType,
+      uiDisplayReasons: reasons,
+      offeredGradeStatusEnum: (json['offeredGradeStatusEnum'] as num?)?.toInt(),
+      offeredGradeStatus: json['offeredGradeStatus']?.toString() ?? '',
+      alreadySignedInToAnExam: json['alreadySignedInToAnExam'] == true,
+      resultValue: (json['resultValue'] as num?)?.toInt(),
+      passed: json['passed'] as bool?,
+      typeName: json['typeName']?.toString() ?? '',
+      examResult: json['examResult']?.toString(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'subjectName': subjectName,
+        'subjectCode': subjectCode,
+        'result': result,
+        'tutor': tutor,
+        'resultDate': resultDate,
+        'term': term,
+        'uiDisplayStateType': uiDisplayStateType,
+        'uiDisplayReasons': uiDisplayReasons,
+        'offeredGradeStatusEnum': offeredGradeStatusEnum,
+        'offeredGradeStatus': offeredGradeStatus,
+        'alreadySignedInToAnExam': alreadySignedInToAnExam,
+        'resultValue': resultValue,
+        'passed': passed,
+        'typeName': typeName,
+        'examResult': examResult,
+      };
+}
+
+class OfferedGradesRequest {
+  static List<OfferedGradeItem> getCachedOfferedGrades() {
+    final raw = storage.DataCache.getCachedOfferedGradesRaw();
+    if (raw == null || raw.isEmpty) return [];
+    try {
+      final decoded = conv.jsonDecode(raw);
+      if (decoded is List) {
+        return decoded
+            .whereType<Map>()
+            .map((e) => OfferedGradeItem.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+      }
+    } catch (_) {}
+    return [];
+  }
+
+  static Future<void> _saveCachedOfferedGrades(List<OfferedGradeItem> items) async {
+    await storage.DataCache.setCachedOfferedGradesRaw(
+      conv.jsonEncode(items.map((e) => e.toJson()).toList()),
+    );
+  }
+
+  static Future<Map<String, dynamic>?> getOfferedGradeDetailsRaw(String indexLineEntryId) async {
+    if (!storage.DataCache.getIsModernApi() || indexLineEntryId.isEmpty) return null;
+    try {
+      final token = await _APIRequest.getSafeAccessToken();
+      final baseUrl = PetitionsRequest.getModernApiBase();
+      final url = Uri.parse(
+        '$baseUrl${URLs.OFFERED_GRADE_DETAILS_URL}?indexLineEntryId=${Uri.encodeQueryComponent(indexLineEntryId)}',
+      );
+      final responseRaw = await _APIRequest.getRequest(url, bearerToken: token);
+      final decoded = conv.jsonDecode(responseRaw);
+      if (decoded is Map && decoded['ErrorMessage'] == null && decoded['data'] is Map) {
+        return Map<String, dynamic>.from(decoded['data'] as Map);
+      }
+    } catch (e) {
+      debug.log('Error fetching offered grade details ($indexLineEntryId): $e');
+    }
+    return null;
+  }
+
+  static Future<List<OfferedGradeItem>?> getOfferedGrades({bool includeDetails = true}) async {
+    if (storage.DataCache.getIsDemoAccount() ?? false) {
+      return [];
+    }
+    if ((storage.DataCache.getHasICSFile() ?? false) || !storage.DataCache.getIsModernApi()) {
+      return [];
+    }
+    if (!storage.DataCache.getHasNetwork()) {
+      return null;
+    }
+
+    try {
+      final token = await _APIRequest.getSafeAccessToken();
+      final baseUrl = PetitionsRequest.getModernApiBase();
+      final paged = await _APIRequest.fetchAllPagedData(
+        '$baseUrl${URLs.OFFERED_GRADES_LIST_URL}',
+        bearerToken: token,
+        pageSize: 50,
+        itemKeyBuilder: (m) => (m['id'] ?? '').toString(),
+      );
+
+      if (!paged.succeeded) {
+        return null;
+      }
+
+      var items = paged.items.map((m) => OfferedGradeItem.fromJson(m)).toList();
+
+      if (includeDetails && items.isNotEmpty) {
+        items = await Future.wait(items.map((item) async {
+          if (item.id.isEmpty) return item;
+          final details = await getOfferedGradeDetailsRaw(item.id);
+          return details != null ? item.mergeDetails(details) : item;
+        }));
+      }
+
+      await _saveCachedOfferedGrades(items);
+      return items;
+    } catch (e) {
+      debug.log('Error fetching offered grades: $e');
+      return null;
+    }
+  }
+
+  static Future<({OfferedGradeItem? updated, String? errorMessage})> acceptOrRejectOfferedGrade({
+    required String indexLineEntryId,
+    required bool accept,
+  }) async {
+    if (!storage.DataCache.getIsModernApi() || !storage.DataCache.getHasNetwork()) {
+      return (updated: null, errorMessage: 'Nincs hálózati kapcsolat.');
+    }
+
+    try {
+      final baseUrl = PetitionsRequest.getModernApiBase();
+      final url = Uri.parse('$baseUrl${URLs.OFFERED_GRADE_ACTION_URL}');
+      final body = conv.jsonEncode({
+        'accept': accept,
+        'indexLineEntryId': indexLineEntryId,
+      });
+      final responseRaw = await _APIRequest.postRequestWithRetry(url, body);
+      final decoded = conv.jsonDecode(responseRaw);
+
+      if (decoded is Map) {
+        if (decoded['ErrorMessage'] != null) {
+          return (updated: null, errorMessage: decoded['ErrorMessage'].toString());
+        }
+        String? notifMsg;
+        if (decoded['notification'] is List && (decoded['notification'] as List).isNotEmpty) {
+          final firstNotif = (decoded['notification'] as List).first;
+          if (firstNotif is Map) {
+            notifMsg = (firstNotif['message'] ?? firstNotif['title'] ?? '').toString().trim();
+          } else if (firstNotif != null) {
+            notifMsg = firstNotif.toString().trim();
+          }
+        }
+
+        if (decoded['data'] is Map) {
+          final detailsMap = Map<String, dynamic>.from(decoded['data'] as Map);
+          final updated = OfferedGradeItem.fromJson(detailsMap).mergeDetails(detailsMap);
+
+          // Frissítsük a lokális gyorsítótárat is azonnal
+          final cached = getCachedOfferedGrades();
+          final nextList = <OfferedGradeItem>[];
+          bool replaced = false;
+          for (final item in cached) {
+            if (item.id == updated.id) {
+              nextList.add(updated);
+              replaced = true;
+            } else {
+              nextList.add(item);
+            }
+          }
+          if (!replaced) nextList.insert(0, updated);
+          await _saveCachedOfferedGrades(nextList);
+
+          // Frissítsük a teendőszám cache-t ha volt benne SuggestedMark
+          unawaited(TasksRequest.getTaskCounts());
+
+          return (updated: updated, errorMessage: null);
+        }
+
+        return (
+          updated: null,
+          errorMessage: (notifMsg != null && notifMsg.isNotEmpty)
+              ? notifMsg
+              : 'A művelet elutasításra került a szerver által.',
+        );
+      }
+    } catch (e) {
+      debug.log('Error acceptOrRejectOfferedGrade: $e');
+      return (updated: null, errorMessage: e.toString());
+    }
+    return (updated: null, errorMessage: 'Ismeretlen szerverhiba.');
   }
 }

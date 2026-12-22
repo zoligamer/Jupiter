@@ -4,6 +4,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../API/api_coms.dart';
 import '../colors.dart';
 import '../haptics.dart';
+import '../storage.dart' as storage;
 
 class QuestionnairesPage extends StatefulWidget {
   const QuestionnairesPage({super.key});
@@ -41,7 +42,24 @@ class _QuestionnairesPageState extends State<QuestionnairesPage> with SingleTick
       }
     });
 
+    _loadFromCache();
     _fetchData();
+  }
+
+  void _loadFromCache() {
+    try {
+      final cachedActive = TasksRequest.getCachedQuestionnaires();
+      final cachedFinished = TasksRequest.getCachedFinishedQuestionnaires();
+      if (cachedActive.isNotEmpty) {
+        _activeQuestionnaires = cachedActive;
+        _isLoadingActive = false;
+      }
+      if (cachedFinished.isNotEmpty) {
+        _finishedQuestionnaires = cachedFinished;
+        _isLoadingFinished = false;
+      }
+      _applySearchFilter();
+    } catch (_) {}
   }
 
   @override
@@ -75,17 +93,38 @@ class _QuestionnairesPageState extends State<QuestionnairesPage> with SingleTick
       AppHaptics.lightImpact();
     }
 
-    setState(() {
-      _isLoadingActive = true;
-      _isLoadingFinished = true;
-    });
+    await storage.DataCache.checkAndRefreshNetwork();
+    final hasNetwork = storage.DataCache.getHasNetwork();
+    final allowAuto = storage.DataCache.isAutoNetworkAllowed();
+
+    if (!hasNetwork || (!isRefresh && !allowAuto)) {
+      if (mounted) {
+        setState(() {
+          _isLoadingActive = false;
+          _isLoadingFinished = false;
+        });
+      }
+      if (isRefresh && !hasNetwork) {
+        Fluttertoast.showToast(msg: 'Offline mód – gyorsítótárazott kérdőívek láthatók.');
+      }
+      return;
+    }
+
+    if (mounted && (isRefresh || _activeQuestionnaires.isEmpty)) {
+      setState(() => _isLoadingActive = _activeQuestionnaires.isEmpty || isRefresh);
+    }
+    if (mounted && (isRefresh || _finishedQuestionnaires.isEmpty)) {
+      setState(() => _isLoadingFinished = _finishedQuestionnaires.isEmpty || isRefresh);
+    }
 
     // 1. Kitöltendő kérdőívek
     try {
       final active = await TasksRequest.getQuestionnaires();
       if (mounted) {
         setState(() {
-          _activeQuestionnaires = active;
+          if (active != null) {
+            _activeQuestionnaires = active;
+          }
           _isLoadingActive = false;
           _applySearchFilter();
         });
@@ -99,7 +138,9 @@ class _QuestionnairesPageState extends State<QuestionnairesPage> with SingleTick
       final finished = await TasksRequest.getFinishedQuestionnaires();
       if (mounted) {
         setState(() {
-          _finishedQuestionnaires = finished;
+          if (finished != null) {
+            _finishedQuestionnaires = finished;
+          }
           _isLoadingFinished = false;
           _applySearchFilter();
         });

@@ -3,6 +3,7 @@ import 'package:flutter_native_splash/flutter_native_splash.dart';
 import 'package:jupiter/colors.dart';
 import 'package:jupiter/storage.dart';
 import 'package:provider/provider.dart';
+import 'Misc/auto_updater.dart';
 import 'Misc/background_service.dart';
 import 'Pages/startup_page.dart';
 import 'language.dart';
@@ -10,6 +11,7 @@ import 'language.dart';
 void main() {
   WidgetsBinding widgetsBinding = WidgetsFlutterBinding.ensureInitialized();
   FlutterNativeSplash.preserve(widgetsBinding: widgetsBinding);
+  AppUpdater.ensureInstalledVersion();
   BackgroundService.initialize();
   DataCache.loadThemeOnly().whenComplete((){
     AppColors.initialize();

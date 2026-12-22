@@ -15,56 +15,70 @@ class MasterHubWidgetProvider : HomeWidgetProvider() {
         appWidgetIds: IntArray,
         widgetData: SharedPreferences
     ) {
-        appWidgetIds.forEach { widgetId ->
-            val views = RemoteViews(context.packageName, R.layout.widget_master_hub).apply {
-                // 1. Következő óra adatok (Terem, idősáv, állapot-badge)
-                val room = widgetData.getString("class_room", "📍 --:--") ?: "📍 --:-- "
-                val time = widgetData.getString("class_time", "--:-- - --:--") ?: "--:-- - --:--"
-                val badge = widgetData.getString("class_time_remaining", "Órarend") ?: "Órarend"
+        updateWidgets(context, appWidgetManager, appWidgetIds, widgetData)
+        WidgetRefreshScheduler.scheduleNextTransitions(context, widgetData)
+    }
 
-                setTextViewText(R.id.hub_class_room, room)
-                setTextViewText(R.id.hub_class_time, "⏱️ $time")
-                setTextViewText(R.id.hub_class_badge, badge)
+    companion object {
+        fun updateWidgets(
+            context: Context,
+            appWidgetManager: AppWidgetManager,
+            appWidgetIds: IntArray,
+            widgetData: SharedPreferences
+        ) {
+            val evaluated = WidgetLocalEvaluator.evaluate(context, widgetData)
+            val unreadCount = WidgetLocalEvaluator.readNumberInt(widgetData, "messages_count", 0)
+            val taskCount = evaluated.tasksCount
 
-                // 2. Üzenetek állapot (Ikon + pötty/szám vagy pipa)
-                val unreadCount = widgetData.getInt("messages_count", 0)
-                val messagesDisplay = if (unreadCount > 0) "✉️ ● $unreadCount" else "✉️ ✓"
-                setTextViewText(R.id.hub_messages_text, messagesDisplay)
-
-                // 3. Kredit progress állapot (Ikon + kredit érték)
-                val earnedCredits = widgetData.getInt("credits_earned", 0)
-                val creditsDisplay = if (earnedCredits > 0) "🎓 $earnedCredits kr" else "🎓 -- kr"
-                setTextViewText(R.id.hub_credits_text, creditsDisplay)
-
-                // 4. Teendők állapot (Ikon + pötty/szám vagy pipa)
-                val taskCount = widgetData.getInt("tasks_count", 0)
-                val tasksDisplay = if (taskCount > 0) "📋 ● $taskCount" else "📋 ✓"
-                setTextViewText(R.id.hub_tasks_text, tasksDisplay)
-
-                // Kattintáskezelők (Deep linking célzott fülekhez)
-                setOnClickPendingIntent(
-                    R.id.hub_class_section,
-                    HomeWidgetLaunchIntent.getActivity(context, MainActivity::class.java, Uri.parse("jupiter://open?tab=timetable"))
-                )
-                setOnClickPendingIntent(
-                    R.id.hub_messages_box,
-                    HomeWidgetLaunchIntent.getActivity(context, MainActivity::class.java, Uri.parse("jupiter://open?tab=messages"))
-                )
-                setOnClickPendingIntent(
-                    R.id.hub_credits_box,
-                    HomeWidgetLaunchIntent.getActivity(context, MainActivity::class.java, Uri.parse("jupiter://open?tab=markbook"))
-                )
-                setOnClickPendingIntent(
-                    R.id.hub_tasks_box,
-                    HomeWidgetLaunchIntent.getActivity(context, MainActivity::class.java, Uri.parse("jupiter://open?tab=questionnaires"))
-                )
-                setOnClickPendingIntent(
-                    R.id.widget_root,
-                    HomeWidgetLaunchIntent.getActivity(context, MainActivity::class.java, Uri.parse("jupiter://open?tab=timetable"))
-                )
+            val primaryHeadline = when {
+                evaluated.isLoggedOut -> "Jelentkezz be!"
+                evaluated.classRoom.isNotEmpty() -> evaluated.classRoom
+                else -> evaluated.classTitle
             }
 
-            appWidgetManager.updateAppWidget(widgetId, views)
+            appWidgetIds.forEach { widgetId ->
+                val views = RemoteViews(context.packageName, R.layout.widget_master_hub).apply {
+                    setTextViewText(R.id.hub_class_room, primaryHeadline)
+                    setTextViewText(R.id.hub_class_time, "⏱️ ${evaluated.classTime}")
+                    WidgetLocalEvaluator.applyCountdownView(
+                        this,
+                        R.id.hub_class_badge,
+                        R.id.hub_class_chronometer,
+                        evaluated
+                    )
+
+                    val messagesDisplay = if (unreadCount > 0) "✉️ ● $unreadCount" else "✉️ ✓"
+                    setTextViewText(R.id.hub_messages_text, messagesDisplay)
+
+                    setTextViewText(R.id.hub_credits_text, evaluated.creditsHubDisplay)
+
+                    val tasksDisplay = if (taskCount > 0) "📋 ● $taskCount" else "📋 ✓"
+                    setTextViewText(R.id.hub_tasks_text, tasksDisplay)
+
+                    setOnClickPendingIntent(
+                        R.id.hub_class_section,
+                        HomeWidgetLaunchIntent.getActivity(context, MainActivity::class.java, Uri.parse("jupiter://open?tab=timetable"))
+                    )
+                    setOnClickPendingIntent(
+                        R.id.hub_messages_box,
+                        HomeWidgetLaunchIntent.getActivity(context, MainActivity::class.java, Uri.parse("jupiter://open?tab=messages"))
+                    )
+                    setOnClickPendingIntent(
+                        R.id.hub_credits_box,
+                        HomeWidgetLaunchIntent.getActivity(context, MainActivity::class.java, Uri.parse("jupiter://open?tab=markbook"))
+                    )
+                    setOnClickPendingIntent(
+                        R.id.hub_tasks_box,
+                        HomeWidgetLaunchIntent.getActivity(context, MainActivity::class.java, Uri.parse("jupiter://open?tab=tasks"))
+                    )
+                    setOnClickPendingIntent(
+                        R.id.widget_root,
+                        HomeWidgetLaunchIntent.getActivity(context, MainActivity::class.java, Uri.parse("jupiter://open?tab=timetable"))
+                    )
+                }
+
+                appWidgetManager.updateAppWidget(widgetId, views)
+            }
         }
     }
 }

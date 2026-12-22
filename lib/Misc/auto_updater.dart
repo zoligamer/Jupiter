@@ -19,9 +19,19 @@ class AppUpdater {
   /// Reaktív értesítők a felület számára
   static final ValueNotifier<bool> hasUpdateNotifier = ValueNotifier<bool>(false);
   static final ValueNotifier<String?> latestVersionNotifier = ValueNotifier<String?>(null);
-  static String installedVersion = "2.3.1";
+  static String installedVersion = "";
   static String latestAvailableVersion = "";
   static Map<String, dynamic>? latestReleaseData;
+
+  /// A build valós verziószámának lekérése natív csomaginformációból (pubspec.yaml / APK)
+  static Future<String> ensureInstalledVersion() async {
+    if (installedVersion.isNotEmpty) return installedVersion;
+    try {
+      final packageInfo = await PackageInfo.fromPlatform();
+      installedVersion = packageInfo.version;
+    } catch (_) {}
+    return installedVersion;
+  }
 
   /// Átirányítás a hivatalos letöltési weboldalra a telefon alapértelmezett böngészőjében
   static Future<void> redirectToDownloadPage() async {
@@ -39,16 +49,11 @@ class AppUpdater {
 
   /// Inicializálás (verzió betöltése és gyorsított gyorsítótár-ellenőrzés)
   static Future<void> initialize() async {
-    try {
-      final packageInfo = await PackageInfo.fromPlatform();
-      installedVersion = packageInfo.version;
-    } catch (_) {
-      installedVersion = "1.0.5";
-    }
+    await ensureInstalledVersion();
 
     try {
       final cachedLatest = await getString('CachedLatestReleaseTag');
-      if (cachedLatest != null && cachedLatest.isNotEmpty) {
+      if (cachedLatest != null && cachedLatest.isNotEmpty && installedVersion.isNotEmpty) {
         latestAvailableVersion = cachedLatest;
         if (_isNewerVersion(installedVersion, cachedLatest)) {
           hasUpdateNotifier.value = true;
@@ -85,14 +90,8 @@ class AppUpdater {
       await saveString('CachedLatestReleaseTag', latestTag);
       await saveInt('ObsoleteAppVerUpdateCacheTime', DateTime.now().millisecondsSinceEpoch);
 
-      if (installedVersion.isEmpty) {
-        try {
-          final packageInfo = await PackageInfo.fromPlatform();
-          installedVersion = packageInfo.version;
-        } catch (_) {
-          installedVersion = "1.0.5";
-        }
-      }
+      await ensureInstalledVersion();
+      if (installedVersion.isEmpty) return;
 
       if (_isNewerVersion(installedVersion, latestTag)) {
         hasUpdateNotifier.value = true;
@@ -267,14 +266,8 @@ class AppUpdater {
 
   /// Megjeleníti a kiadási megjegyzéseket frissítés után (csak egyszer verziónként)
   static Future<void> showPostUpdateChangelogIfNeeded(BuildContext context) async {
-    if (installedVersion.isEmpty) {
-      try {
-        final packageInfo = await PackageInfo.fromPlatform();
-        installedVersion = packageInfo.version;
-      } catch (_) {
-        installedVersion = "1.0.5";
-      }
-    }
+    await ensureInstalledVersion();
+    if (installedVersion.isEmpty) return;
 
     final lastSeen = DataCache.getLastSeenChangelogVersion();
     if (lastSeen == null) {
@@ -293,6 +286,7 @@ class AppUpdater {
 
   /// Megjeleníti a megadott (vagy legújabb) verzió kiadási jegyzeteit
   static Future<void> showReleaseChangelog(BuildContext context, {String? version}) async {
+    await ensureInstalledVersion();
     final theme = AppColors.getTheme();
     final targetVer = version ?? (installedVersion.isNotEmpty ? installedVersion : "legújabb");
 

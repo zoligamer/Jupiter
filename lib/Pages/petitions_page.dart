@@ -62,6 +62,8 @@ class _PetitionsPageState extends State<PetitionsPage> with SingleTickerProvider
 
   void _loadFromCache() {
     try {
+      _counts = PetitionsRequest.getCachedPetitionCounts();
+
       final rawTemplates = storage.DataCache.getCachedPetitionTemplatesRaw();
       if (rawTemplates.isNotEmpty) {
         _templates = rawTemplates.map((raw) => PetitionTemplate.fromJson(conv.jsonDecode(raw))).toList();
@@ -105,6 +107,24 @@ class _PetitionsPageState extends State<PetitionsPage> with SingleTickerProvider
       AppHaptics.lightImpact();
     }
 
+    await storage.DataCache.checkAndRefreshNetwork();
+    final hasNetwork = storage.DataCache.getHasNetwork();
+    final allowAuto = storage.DataCache.isAutoNetworkAllowed();
+
+    if (!hasNetwork || (!isRefresh && !allowAuto)) {
+      if (mounted) {
+        setState(() {
+          _isLoadingTemplates = false;
+          _isLoadingSubmitted = false;
+          _isLoadingStarted = false;
+        });
+      }
+      if (isRefresh && !hasNetwork) {
+        Fluttertoast.showToast(msg: 'Offline mód – gyorsítótárazott kérvények láthatók.');
+      }
+      return;
+    }
+
     // Parallel background fetch
     Future.microtask(() async {
       final counts = await PetitionsRequest.getPetitionCounts();
@@ -117,74 +137,51 @@ class _PetitionsPageState extends State<PetitionsPage> with SingleTickerProvider
 
     Future.microtask(() async {
       final freshTemplates = await PetitionsRequest.getAvailableTemplates();
-      if (freshTemplates.isNotEmpty && mounted) {
-        setState(() {
-          _templates = freshTemplates;
-          _applySearchFilter();
-          _isLoadingTemplates = false;
-        });
-        // Cache them
+      if (freshTemplates != null) {
+        if (mounted) {
+          setState(() {
+            _templates = freshTemplates;
+            _applySearchFilter();
+            _isLoadingTemplates = false;
+          });
+        }
         final rawList = freshTemplates.map((t) => conv.jsonEncode(t.toJson())).toList();
         await storage.DataCache.setCachedPetitionTemplatesRaw(rawList);
       } else if (mounted) {
-        setState(() {
-          if (freshTemplates.isEmpty) {
-            _templates = [];
-            _applySearchFilter();
-          }
-          _isLoadingTemplates = false;
-        });
-        if (freshTemplates.isEmpty) {
-          await storage.DataCache.setCachedPetitionTemplatesRaw([]);
-        }
+        setState(() => _isLoadingTemplates = false);
       }
     });
 
     Future.microtask(() async {
       final freshSubmitted = await PetitionsRequest.getSubmittedPetitions();
-      if (freshSubmitted.isNotEmpty && mounted) {
-        setState(() {
-          _submitted = freshSubmitted;
-          _isLoadingSubmitted = false;
-        });
-        // Cache them
+      if (freshSubmitted != null) {
+        if (mounted) {
+          setState(() {
+            _submitted = freshSubmitted;
+            _isLoadingSubmitted = false;
+          });
+        }
         final rawList = freshSubmitted.map((s) => conv.jsonEncode(s.toJson())).toList();
         await storage.DataCache.setCachedSubmittedPetitionsRaw(rawList);
       } else if (mounted) {
-        setState(() {
-          if (freshSubmitted.isEmpty) {
-            _submitted = [];
-          }
-          _isLoadingSubmitted = false;
-        });
-        if (freshSubmitted.isEmpty) {
-          await storage.DataCache.setCachedSubmittedPetitionsRaw([]);
-        }
+        setState(() => _isLoadingSubmitted = false);
       }
     });
 
     Future.microtask(() async {
       final freshStarted = await PetitionsRequest.getStartedPetitions();
-      if (freshStarted.isNotEmpty && mounted) {
-        setState(() {
-          _started = freshStarted;
-          _applySearchFilter();
-          _isLoadingStarted = false;
-        });
-        // Cache them
+      if (freshStarted != null) {
+        if (mounted) {
+          setState(() {
+            _started = freshStarted;
+            _applySearchFilter();
+            _isLoadingStarted = false;
+          });
+        }
         final rawList = freshStarted.map((s) => conv.jsonEncode(s.toJson())).toList();
         await storage.DataCache.setCachedStartedPetitionsRaw(rawList);
       } else if (mounted) {
-        setState(() {
-          if (freshStarted.isEmpty) {
-            _started = [];
-            _applySearchFilter();
-          }
-          _isLoadingStarted = false;
-        });
-        if (freshStarted.isEmpty) {
-          await storage.DataCache.setCachedStartedPetitionsRaw([]);
-        }
+        setState(() => _isLoadingStarted = false);
       }
     });
   }

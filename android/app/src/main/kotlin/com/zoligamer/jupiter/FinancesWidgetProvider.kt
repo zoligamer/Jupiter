@@ -15,23 +15,34 @@ class FinancesWidgetProvider : HomeWidgetProvider() {
         appWidgetIds: IntArray,
         widgetData: SharedPreferences
     ) {
-        appWidgetIds.forEach { widgetId ->
-            val views = RemoteViews(context.packageName, R.layout.widget_finances).apply {
-                val balance = widgetData.getString("finances_balance", "0 Ft")
-                val account = widgetData.getString("finances_account", "Számlaszám másolása")
+        updateWidgets(context, appWidgetManager, appWidgetIds, widgetData)
+    }
 
-                setTextViewText(R.id.widget_finances_balance, balance)
-                setTextViewText(R.id.widget_finances_account, account)
+    companion object {
+        fun updateWidgets(
+            context: Context,
+            appWidgetManager: AppWidgetManager,
+            appWidgetIds: IntArray,
+            widgetData: SharedPreferences
+        ) {
+            val balance = widgetData.getString("finances_balance", "0 Ft")
+            val account = widgetData.getString("finances_account", "Számlaszám másolása")
 
-                val pendingIntent = HomeWidgetLaunchIntent.getActivity(
-                    context,
-                    MainActivity::class.java,
-                    Uri.parse("jupiter://open?tab=payments")
-                )
-                setOnClickPendingIntent(R.id.widget_root, pendingIntent)
-                setOnClickPendingIntent(R.id.widget_finances_topup_btn, pendingIntent)
+            appWidgetIds.forEach { widgetId ->
+                val views = RemoteViews(context.packageName, R.layout.widget_finances).apply {
+                    setTextViewText(R.id.widget_finances_balance, balance)
+                    setTextViewText(R.id.widget_finances_account, account)
+
+                    val pendingIntent = HomeWidgetLaunchIntent.getActivity(
+                        context,
+                        MainActivity::class.java,
+                        Uri.parse("jupiter://open?tab=payments")
+                    )
+                    setOnClickPendingIntent(R.id.widget_root, pendingIntent)
+                    setOnClickPendingIntent(R.id.widget_finances_topup_btn, pendingIntent)
+                }
+                appWidgetManager.updateAppWidget(widgetId, views)
             }
-            appWidgetManager.updateAppWidget(widgetId, views)
         }
     }
 }

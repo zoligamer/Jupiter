@@ -8,7 +8,9 @@ import 'package:jupiter/colors.dart';
 import 'package:jupiter/haptics.dart';
 import 'package:jupiter/language.dart';
 import '../API/api_coms.dart' as api;
+import '../API/ics_calendar.dart';
 import '../Misc/custom_snackbar.dart';
+import '../local_file_actions.dart';
 import '../storage.dart' as storage;
 import '../storage.dart';
 import 'main_page.dart' as main_page;
@@ -768,6 +770,168 @@ class _SetupPageLoginState extends State<SetupPageLogin>{
     });
   }
 
+  Future<void> _enterIcsMode() async {
+    await storage.DataCache.setUsername('ICS Naptár');
+    await storage.DataCache.setPassword('');
+    await storage.DataCache.setHasICSFile(true);
+    await storage.DataCache.setHasLogin(1);
+    await ICSCalendar.initialize();
+    if (!mounted) return;
+    Navigator.pushAndRemoveUntil(
+      context,
+      MaterialPageRoute(builder: (context) => const main_page.HomePage()),
+      (route) => false,
+    );
+  }
+
+  Future<void> _showIcsImportModal() async {
+    AppHaptics.lightImpact();
+    final urlController = TextEditingController();
+    bool isDownloading = false;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: AppColors.getTheme().rootBackground,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (sheetCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            final theme = AppColors.getTheme();
+            return SafeArea(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  20,
+                  16,
+                  20,
+                  18 + MediaQuery.of(ctx).viewInsets.bottom,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(Icons.event_note_rounded, color: theme.primary, size: 22),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            'ICS Órarend használata (Bejelentkezés nélkül)',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: theme.textColor,
+                              fontWeight: FontWeight.w800,
+                              fontSize: 15.5,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Importálj egy Neptun / Google Calendar .ics fájlt vagy naptár linket az offline órarendhez és widgetekhez.',
+                      style: TextStyle(
+                        color: theme.textColor.withValues(alpha: 0.68),
+                        fontSize: 12.5,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton.icon(
+                        onPressed: isDownloading
+                            ? null
+                            : () {
+                                AppHaptics.lightImpact();
+                                IcsImportHelper.onCalendarUploadAction((ok) async {
+                                  if (ok) {
+                                    if (ctx.mounted) Navigator.pop(ctx);
+                                    await _enterIcsMode();
+                                  } else {
+                                    _showSnackbar('Nem sikerült beolvasni a kiválasztott .ics fájlt.', 4);
+                                  }
+                                });
+                              },
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: theme.primary,
+                          foregroundColor: theme.onPrimary,
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                        ),
+                        icon: const Icon(Icons.upload_file_rounded, size: 19),
+                        label: const Text('.ics fájl kiválasztása', style: TextStyle(fontWeight: FontWeight.bold)),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: urlController,
+                      keyboardType: TextInputType.url,
+                      style: TextStyle(color: theme.textColor, fontSize: 13.5),
+                      decoration: InputDecoration(
+                        labelText: 'Naptár URL (.ics / webcal://)',
+                        hintText: 'https://.../calendar.ics',
+                        prefixIcon: Icon(Icons.link_rounded, color: theme.primary),
+                        filled: true,
+                        fillColor: theme.textColor.withValues(alpha: 0.05),
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: isDownloading
+                            ? null
+                            : () async {
+                                final raw = urlController.text.trim();
+                                if (raw.isEmpty) {
+                                  _showSnackbar('Adj meg egy érvényes .ics URL linket!', 3);
+                                  return;
+                                }
+                                setSheetState(() => isDownloading = true);
+                                final ok = await IcsImportHelper.importFromUrl(raw);
+                                if (!ctx.mounted) return;
+                                setSheetState(() => isDownloading = false);
+                                if (ok) {
+                                  Navigator.pop(ctx);
+                                  await _enterIcsMode();
+                                } else {
+                                  _showSnackbar('Nem sikerült letölteni vagy érvénytelen az .ics link.', 4);
+                                }
+                              },
+                        style: OutlinedButton.styleFrom(
+                          side: BorderSide(color: theme.primary.withValues(alpha: 0.6)),
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                        ),
+                        icon: isDownloading
+                            ? SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(strokeWidth: 2, color: theme.primary),
+                              )
+                            : Icon(Icons.download_rounded, size: 18, color: theme.primary),
+                        label: Text(
+                          'Letöltés linkről',
+                          style: TextStyle(color: theme.primary, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+    urlController.dispose();
+  }
+
   double _horizontalDrag = 0;
   bool _dragDebounce = false;
 
@@ -1085,7 +1249,41 @@ class _SetupPageLoginState extends State<SetupPageLogin>{
                             ),
                           ),
                         ],
-                      )
+                      ),
+                      const SizedBox(height: 18),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
+                            onPressed: _showIcsImportModal,
+                            style: OutlinedButton.styleFrom(
+                              side: BorderSide(
+                                color: AppColors.getTheme().primary.withValues(alpha: 0.4),
+                              ),
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                            icon: Icon(
+                              Icons.calendar_today_rounded,
+                              size: 16,
+                              color: AppColors.getTheme().primary,
+                            ),
+                            label: Text(
+                              'ICS naptár (.ics fájl vagy link) használata',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: AppColors.getTheme().primary,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                 ),

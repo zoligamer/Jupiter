@@ -12,6 +12,7 @@ import '../Misc/emojirich_text.dart';
 import '../Misc/background_service.dart';
 import '../Pages/startup_page.dart';
 import '../Misc/auto_updater.dart';
+import '../Misc/native_system_bridge.dart';
 import '../Widgets/app_tutorial_modal.dart';
 import '../Widgets/widget_data_service.dart';
 
@@ -30,6 +31,8 @@ class _SettingsPageState extends State<SettingsPage> {
   late bool _bgWifiOnly;
   late bool _bgSyncEnabled;
   late bool _widgetSyncEnabled;
+  late bool _dataSavingMode;
+  bool _batteryUnrestricted = true;
   late bool _seasonalThemeEnabled;
   List<LangPackMap> _availableLanguages = Language.getAllLanguagesWithNative();
 
@@ -44,10 +47,19 @@ class _SettingsPageState extends State<SettingsPage> {
     _bgWifiOnly = DataCache.getBackgroundSyncWifiOnly();
     _bgSyncEnabled = DataCache.getBackgroundSyncEnabled();
     _widgetSyncEnabled = DataCache.getWidgetBackgroundSyncEnabled();
+    _dataSavingMode = DataCache.getDataSavingMode();
     _seasonalThemeEnabled = DataCache.getSeasonalThemeEnabled();
 
     _initLanguageSelection();
     _loadOnlineLanguages();
+    _checkBatteryStatus();
+  }
+
+  Future<void> _checkBatteryStatus() async {
+    final unrestricted = await NativeSystemBridge.isBatteryOptimizationIgnored();
+    if (mounted) {
+      setState(() => _batteryUnrestricted = unrestricted);
+    }
   }
 
   void _initLanguageSelection() {
@@ -179,7 +191,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ],
           ),
           content: Text(
-            'Biztosan törölni szeretnéd a helyi gyorsítótárat? A bejelentkezésed és jelszavad megmarad, a tantárgyak, naptár és üzenetek újra letöltődnek a Neptun szerverről.',
+            'Biztosan törölni szeretnéd a helyi gyorsítótárat? A bejelentkezésed és jelszavad megmarad, viszont a tantárgyak, naptár, saját felvett órák, levelek és teendők törlődnek és újra letöltődnek a Neptun szerverről.',
             style: TextStyle(color: theme.textColor.withValues(alpha: 0.8), fontSize: 13),
           ),
           actions: [
@@ -195,6 +207,7 @@ class _SettingsPageState extends State<SettingsPage> {
               onPressed: () async {
                 Navigator.pop(ctx);
                 await DataCache.clearLocalCachePreservingLogin();
+                await WidgetDataService.updateAllWidgets();
                 Fluttertoast.showToast(msg: "🧹 Gyorsítótár sikeresen kiürítve!");
                 setState(() {});
               },
@@ -451,12 +464,25 @@ class _SettingsPageState extends State<SettingsPage> {
           // Üzenet értesítések (Neptun Mail) - Kifejezetten a felhasználó kérésére hozzáadva!
           _buildSwitchTile(
             icon: Icons.mail_outline_rounded,
-            title: 'Neptun üzenet értesítések',
-            subtitle: 'Új beérkező hivatalos és oktatói levelek automatikus jelzése',
+            title: AppStrings.getLanguagePack().popup_case1_settingOption_MessageNotifications,
+            subtitle: AppStrings.getLanguagePack().popup_case1_settingOption_MessageNotificationsDescription,
             value: DataCache.getNeedMessageNotifications() ?? true,
             onChanged: (b) async {
               AppHaptics.lightImpact();
               await DataCache.setNeedMessageNotifications(b ? 1 : 0);
+              setState(() {});
+            },
+          ),
+
+          // Megajánlott jegy értesítések
+          _buildSwitchTile(
+            icon: Icons.workspace_premium_outlined,
+            title: AppStrings.getLanguagePack().offeredGrades_NotifSettingTitle,
+            subtitle: AppStrings.getLanguagePack().offeredGrades_NotifSettingDesc,
+            value: DataCache.getNeedOfferedGradeNotifications() ?? true,
+            onChanged: (b) async {
+              AppHaptics.lightImpact();
+              await DataCache.setNeedOfferedGradeNotifications(b ? 1 : 0);
               setState(() {});
             },
           ),
@@ -668,6 +694,24 @@ class _SettingsPageState extends State<SettingsPage> {
             },
           ),
 
+          // Adatforgalom-kímélő mód
+          _buildSwitchTile(
+            icon: Icons.data_saver_on_rounded,
+            title: 'Adatforgalom-kímélő mód',
+            subtitle: 'Mobilneten csak gyorsítótárból tölt (Wi-Fi-n automatikusan frissül)',
+            value: _dataSavingMode,
+            onChanged: (b) async {
+              AppHaptics.lightImpact();
+              setState(() => _dataSavingMode = b);
+              await DataCache.setDataSavingMode(b);
+              Fluttertoast.showToast(
+                msg: b
+                    ? "Adatforgalom-kímélő mód bekapcsolva (mobilneten offline cache)"
+                    : "Adatforgalom-kímélő mód kikapcsolva",
+              );
+            },
+          ),
+
           // Kezdőképernyő widgetek háttérfrissítése
           _buildSwitchTile(
             icon: Icons.widgets_outlined,
@@ -686,6 +730,48 @@ class _SettingsPageState extends State<SettingsPage> {
               }
             },
           ),
+
+          if (Platform.isAndroid)
+            ListTile(
+              leading: Icon(
+                _batteryUnrestricted ? Icons.battery_charging_full_rounded : Icons.battery_alert_rounded,
+                color: _batteryUnrestricted ? theme.currentClassGreen : const Color(0xFFF59E0B),
+                size: 22,
+              ),
+              title: Text(
+                'Widget háttér-engedély (Akkumulátor)',
+                style: TextStyle(color: theme.textColor, fontWeight: FontWeight.w600, fontSize: 14),
+              ),
+              subtitle: Text(
+                _batteryUnrestricted
+                    ? 'Korlátlan háttérbeállítás aktív – pontos widget időzítés'
+                    : 'Akkumulátorkímélő aktív – koppints a korlátlan mód engedélyezéséhez',
+                style: TextStyle(color: theme.textColor.withValues(alpha: 0.6), fontSize: 11.5),
+              ),
+              trailing: OutlinedButton(
+                style: OutlinedButton.styleFrom(
+                  side: BorderSide(
+                    color: _batteryUnrestricted
+                        ? theme.currentClassGreen.withValues(alpha: 0.5)
+                        : theme.primary.withValues(alpha: 0.6),
+                  ),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                ),
+                onPressed: () async {
+                  AppHaptics.lightImpact();
+                  await NativeSystemBridge.openBatteryOptimizationSettings();
+                  Future.delayed(const Duration(seconds: 2), _checkBatteryStatus);
+                },
+                child: Text(
+                  _batteryUnrestricted ? 'Rendben' : 'Beállítás',
+                  style: TextStyle(
+                    color: _batteryUnrestricted ? theme.currentClassGreen : theme.primary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ),
 
           // ==========================================
           // 4. KATEGÓRIA: ÓRAREND & TERVEZŐ
@@ -823,7 +909,7 @@ class _SettingsPageState extends State<SettingsPage> {
             leading: Icon(Icons.system_update_rounded, color: theme.primary, size: 22),
             title: Text(AppStrings.getLanguagePack().popup_case7_ButtonUpdateNow, style: TextStyle(color: theme.textColor, fontWeight: FontWeight.w600, fontSize: 14)),
             subtitle: Text(
-              'Telepített verzió: ${AppUpdater.installedVersion.isNotEmpty ? AppUpdater.installedVersion : "1.0.5"}',
+              'Telepített verzió: ${AppUpdater.installedVersion.isNotEmpty ? AppUpdater.installedVersion : "..."}',
               style: TextStyle(color: theme.textColor.withValues(alpha: 0.6), fontSize: 11.5),
             ),
             trailing: Icon(Icons.chevron_right_rounded, color: theme.textColor.withValues(alpha: 0.4)),

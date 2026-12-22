@@ -73,6 +73,7 @@ class DataCache{
     _hasCachedPayments = false;
     _hasCachedFirstWeekEpoch = false;
     _hasCachedPeriods = false;
+    _hasCachedMail = false;
     _firstweekOfSemesterEpoch = 0;
     _isDemoAccount = false;
     _icsLocationPath = '';
@@ -83,6 +84,27 @@ class DataCache{
     _cachedPetitionTemplatesRaw = [];
     _cachedSubmittedPetitionsRaw = [];
     _cachedStartedPetitionsRaw = [];
+    _cachedPetitionCountsRaw = null;
+    _cachedActiveQuestionnairesRaw = null;
+    _cachedFinishedQuestionnairesRaw = null;
+    _cachedDashboardTasksRaw = null;
+    _cachedTaskCountsRaw = null;
+    _cachedOfferedGradesRaw = null;
+    _cachedCustomEventsRaw = null;
+    _cachedCalendarWeeksRaw = null;
+    _cachedMarkbookJson = null;
+    _cachedPeriodsJson = null;
+    _cachedPaymentsJson = null;
+    _cachedMailsJson = null;
+    _cachedMailContentMapRaw = null;
+    _cachedCourseDetailsMapRaw = null;
+    _cachedCreditProgressJson = null;
+    _cachedRegPlannerDraftsRaw = null;
+    _cachedRegCatalogRaw = null;
+    _accountBalance = null;
+    _accountBalanceCurrency = 'HUF';
+    _accountCollectiveBankAccount = null;
+    _unreadMailCount = 0;
     _cachedUserAvatarBase64 = null;
     _cachedAvatarBytes = null;
     _cachedFallbackColor = null;
@@ -102,10 +124,12 @@ class DataCache{
     setNeedClassNotifications(_persistentSetting_showClassNotifications! ? 1 : 0);
     setNeedPaymentsNotifications(_persistentSetting_showPaymentsNotifications! ? 1 : 0);
     setNeedPeriodsNotifications(_persistentSetting_showPeriodsNotifications! ? 1 : 0);
+    setNeedOfferedGradeNotifications(_persistentSetting_showOfferedGradeNotifications! ? 1 : 0);
     setUserWeekOffset(_persistentSetting_weekOffset!);
     setUserSelectedLanguage(_persistentSetting_userSelectedLanguage!);
     setUserSelectedLanguageCode(_persistentSetting_userSelectedLanguageCode);
     setNeedsHaptics(_persistentSetting_needBetterHaptics! ? 1 : 0);
+    setDataSavingMode(_persistentSetting_dataSavingMode);
     setIsInstalledFromGPlay(_permanentConfiguration_isInstalledFromGooglePlay!);
     setDownloadedSupportedLanguages(_languageJsonSupportedLangs);
     setDownloadedSupportedLanguagesData(_languageJsonBatch);
@@ -126,6 +150,7 @@ class DataCache{
   List<String> _cachedTermsList = [];
   String? _studentTrainingId;
   late bool _hasNetwork = false;
+  bool _hasWifiOrEthernet = false;
   late bool? _hasLogin = false;
   late bool? _hasCachedCalendar = false;
   late bool? _hasCachedMarkbook = false;
@@ -177,6 +202,7 @@ class DataCache{
   late bool? _persistentSetting_showPaymentsNotifications = true;
   late bool? _persistentSetting_showPeriodsNotifications = true;
   late bool? _persistentSetting_showMessageNotifications = true;
+  late bool? _persistentSetting_showOfferedGradeNotifications = true;
   late bool? _persistentSetting_enableToOfficeToggler = true;
   late bool? _persistentSetting_showToOfficeSchedule = true;
   late bool? _persistentSetting_showPeriodsInCalendar = true;
@@ -191,13 +217,12 @@ class DataCache{
   bool _persistentSetting_enablePaymentColoring = false;
   bool _persistentSetting_widgetBackgroundSyncEnabled = true;
   bool _persistentSetting_seasonalThemeEnabled = false;
+  bool _persistentSetting_dataSavingMode = false;
   String? _persistentSetting_tutorialStatus;
   String? _cachedCreditProgressJson;
   String? _lastSeenChangelogVersion;
 
   late int? _permanentConfiguration_isInstalledFromGooglePlay = 0;
-
-
 
   late List<String> _languageJsonSupportedLangs = [];
   late List<String> _languageJsonBatch = [];
@@ -207,6 +232,22 @@ class DataCache{
   List<String> _cachedPetitionTemplatesRaw = [];
   List<String> _cachedSubmittedPetitionsRaw = [];
   List<String> _cachedStartedPetitionsRaw = [];
+  String? _cachedPetitionCountsRaw;
+  String? _cachedActiveQuestionnairesRaw;
+  String? _cachedFinishedQuestionnairesRaw;
+  String? _cachedDashboardTasksRaw;
+  String? _cachedTaskCountsRaw;
+  String? _cachedOfferedGradesRaw;
+  String? _cachedCustomEventsRaw;
+  String? _cachedCalendarWeeksRaw;
+  String? _cachedMarkbookJson;
+  String? _cachedPeriodsJson;
+  String? _cachedPaymentsJson;
+  String? _cachedMailsJson;
+  String? _cachedMailContentMapRaw;
+  String? _cachedCourseDetailsMapRaw;
+  String? _cachedRegPlannerDraftsRaw;
+  String? _cachedRegCatalogRaw;
   String? _cachedUserAvatarBase64;
   Uint8List? _cachedAvatarBytes;
   String? _cachedFallbackColor;
@@ -230,161 +271,236 @@ class DataCache{
   late String? _icsLocationPath = '';
   late bool? _icsIsUploaded = false;
 
+  static bool _connectivityListenerAttached = false;
+
+  void _updateConnectivity(List<ConnectivityResult> results) {
+    _hasNetwork = results.any((r) => r != ConnectivityResult.none);
+    _hasWifiOrEthernet = results.any(
+      (r) => r == ConnectivityResult.wifi || r == ConnectivityResult.ethernet,
+    );
+  }
+
   static Future<void> loadData() async{return _instance._loadData();}
 
   Future<void> _loadData() async{
+    final prefs = await SharedPreferences.getInstance();
+    Map<String, String> secMap = {};
+    try {
+      secMap = Map<String, String>.from(await _secureStorage.readAll());
+    } catch (_) {}
+
+    Future<String?> readSec(String key) async {
+      final direct = secMap[key];
+      if (direct != null && direct.isNotEmpty) return direct;
+      final migrated = await _readSecure(key);
+      if (migrated != null && migrated.isNotEmpty) {
+        secMap[key] = migrated;
+      }
+      return migrated;
+    }
+
+    Future<String?> migratePlainStr(String plainKey, String secKey) async {
+      String? val = await readSec(secKey);
+      if (val == null || val.isEmpty) {
+        val = prefs.getString(plainKey);
+        if (val != null && val.isNotEmpty) {
+          await _writeSecure(secKey, val);
+          secMap[secKey] = val;
+        }
+      }
+      if (prefs.containsKey(plainKey)) {
+        await prefs.remove(plainKey);
+      }
+      return val;
+    }
+
+    Future<List<String>> migratePlainList(String plainKey, String secKey) async {
+      final secVal = await readSec(secKey);
+      if (secVal != null && secVal.isNotEmpty) {
+        if (prefs.containsKey(plainKey)) {
+          await prefs.remove(plainKey);
+        }
+        try {
+          final decoded = conv.jsonDecode(secVal);
+          if (decoded is List) {
+            return decoded.map((e) => e.toString()).toList();
+          }
+        } catch (_) {}
+      }
+      final plainList = prefs.getStringList(plainKey) ?? [];
+      if (plainList.isNotEmpty) {
+        await _writeSecure(secKey, conv.jsonEncode(plainList));
+      }
+      if (prefs.containsKey(plainKey)) {
+        await prefs.remove(plainKey);
+      }
+      return plainList;
+    }
+
     int? tmp;
 
-    _username = await getString('Username');
-    _instituteUrl = await getString('URL');
+    _username = prefs.getString('Username');
+    _instituteUrl = prefs.getString('URL');
 
-    _password = await _readSecure('neptun_password');
-
+    _password = await readSec('neptun_password');
     if (_password == null) {
-      String? oldPassword = await getString('Password');
+      String? oldPassword = prefs.getString('Password');
       if (oldPassword != null && oldPassword.isNotEmpty) {
         _password = oldPassword;
-        await _secureStorage.write(key: 'neptun_password', value: oldPassword);
+        await _writeSecure('neptun_password', oldPassword);
       }
     }
-    if ((_password ?? '').isNotEmpty) {
-      await (await SharedPreferences.getInstance()).remove('Password');
+    if ((_password ?? '').isNotEmpty && prefs.containsKey('Password')) {
+      await prefs.remove('Password');
     }
 
-    _accessToken = await _readSecure('neptun_jwt_token');
-
+    _accessToken = await readSec('neptun_jwt_token');
     if (_accessToken == null) {
-      String? oldToken = await getString('AccessToken');
+      String? oldToken = prefs.getString('AccessToken');
       if (oldToken != null && oldToken.isNotEmpty) {
         _accessToken = oldToken;
-        await _secureStorage.write(key: 'neptun_jwt_token', value: oldToken);
+        await _writeSecure('neptun_jwt_token', oldToken);
       }
     }
-    if ((_accessToken ?? '').isNotEmpty) {
-      await (await SharedPreferences.getInstance()).remove('AccessToken');
+    if ((_accessToken ?? '').isNotEmpty && prefs.containsKey('AccessToken')) {
+      await prefs.remove('AccessToken');
     }
 
-    _refreshToken = await _readSecure('neptun_refresh_token');
-    _sessionCookieName = await _readSecure('neptun_session_cookie_name');
-    _stickyServerId = await getString('StickyServerId');
+    _refreshToken = await readSec('neptun_refresh_token');
+    _sessionCookieName = await readSec('neptun_session_cookie_name');
+    _stickyServerId = prefs.getString('StickyServerId');
     if (_username != null && _username!.isNotEmpty) {
-      _cachedDeviceCookie = await _readSecure('devicecookie_${_username!.toUpperCase()}');
+      _cachedDeviceCookie = await readSec('devicecookie_${_username!.toUpperCase()}');
     }
 
-    tmp = await getInt('IsModernApi');
+    tmp = prefs.getInt('IsModernApi');
     _isModernApi = tmp != null && tmp != 0;
 
-    tmp = await getInt('HasLogin');
+    tmp = prefs.getInt('HasLogin');
     _hasLogin = tmp != null && tmp != 0;
 
-    tmp = await getInt('HasCachedCalendar');
+    tmp = prefs.getInt('HasCachedCalendar');
     _hasCachedCalendar = tmp != null && tmp != 0;
 
-    tmp = await getInt('HasCachedMarkbook');
+    tmp = prefs.getInt('HasCachedMarkbook');
     _hasCachedMarkbook = tmp != null && tmp != 0;
 
-    tmp = await getInt('HasCachedPayments');
+    tmp = prefs.getInt('HasCachedPayments');
     _hasCachedPayments = tmp != null && tmp != 0;
 
-    tmp = await getInt('HasCachedPeriods');
+    tmp = prefs.getInt('HasCachedPeriods');
     _hasCachedPeriods = tmp != null && tmp != 0;
 
-    tmp = await getInt('HasCachedMail');
+    tmp = prefs.getInt('HasCachedMail');
     _hasCachedMail = tmp != null && tmp != 0;
 
-    final connResults = await Connectivity().checkConnectivity();
-    _hasNetwork = connResults.any((r) => r != ConnectivityResult.none);
-    Connectivity().onConnectivityChanged.listen((event) {
-      _hasNetwork = event.any((r) => r != ConnectivityResult.none);
-    });
+    try {
+      final connResults = await Connectivity().checkConnectivity();
+      _updateConnectivity(connResults);
+    } catch (_) {
+      _hasNetwork = true;
+      _hasWifiOrEthernet = false;
+    }
+    if (!_connectivityListenerAttached) {
+      _connectivityListenerAttached = true;
+      Connectivity().onConnectivityChanged.listen((event) {
+        _updateConnectivity(event);
+      });
+    }
 
-    tmp = await getInt('HasCachedFirstWeekEpoch');
+    tmp = prefs.getInt('HasCachedFirstWeekEpoch');
     _hasCachedFirstWeekEpoch = tmp != null && tmp != 0;
 
-    tmp = await getInt('FirstWeekOfSemesterEpoch');
+    tmp = prefs.getInt('FirstWeekOfSemesterEpoch');
     _firstweekOfSemesterEpoch = tmp ?? 0;
 
-    tmp = await getInt('IsDemoAccount');
+    tmp = prefs.getInt('IsDemoAccount');
     _isDemoAccount = tmp != null && tmp != 0;
 
-    final prefs = await SharedPreferences.getInstance();
     _displayClasses = prefs.getBool('CALENDAR_DisplayClasses') ?? true;
     _displayExams = prefs.getBool('CALENDAR_DisplayExams') ?? true;
     _displayPeriods = prefs.getBool('CALENDAR_DisplayPeriods') ?? true;
 
-    tmp = await getInt('SETTING_IsFamilyFriendlyLoading');
+    tmp = prefs.getInt('SETTING_IsFamilyFriendlyLoading');
     _persistentSetting_familyFriendlyLoadingComments = tmp != null && tmp != 0;
     if(tmp == null){
-      _persistentSetting_familyFriendlyLoadingComments = false;  // this is the default value
+      _persistentSetting_familyFriendlyLoadingComments = false;
     }
 
-    tmp = await getInt('SETTING_IsNeedExamNotifications');
-    _persistentSetting_showExamNotifications = tmp != null && tmp != 0;
-    if(tmp == null){
-      _persistentSetting_showExamNotifications = true;  // this is the default value, not false
-    }
+    tmp = prefs.getInt('SETTING_IsNeedExamNotifications');
+    _persistentSetting_showExamNotifications = tmp != null ? tmp != 0 : true;
 
-    tmp = await getInt('SETTING_IsNeedClassNotifications');
-    _persistentSetting_showClassNotifications = tmp != null && tmp != 0;
-    if(tmp == null){
-      _persistentSetting_showClassNotifications = true;  // this is the default value, not false
-    }
+    tmp = prefs.getInt('SETTING_IsNeedClassNotifications');
+    _persistentSetting_showClassNotifications = tmp != null ? tmp != 0 : true;
 
-    tmp = await getInt('SETTING_IsNeedPaymentsNotifications');
-    _persistentSetting_showPaymentsNotifications = tmp != null && tmp != 0;
-    if(tmp == null){
-      _persistentSetting_showPaymentsNotifications = true;  // this is the default value, not false
-    }
+    tmp = prefs.getInt('SETTING_IsNeedPaymentsNotifications');
+    _persistentSetting_showPaymentsNotifications = tmp != null ? tmp != 0 : true;
 
-    tmp = await getInt('SETTING_IsNeedPeriodsNotifications');
-    _persistentSetting_showPeriodsNotifications = tmp != null && tmp != 0;
-    if(tmp == null){
-      _persistentSetting_showPeriodsNotifications = true;  // this is the default value, not false
-    }
+    tmp = prefs.getInt('SETTING_IsNeedPeriodsNotifications');
+    _persistentSetting_showPeriodsNotifications = tmp != null ? tmp != 0 : true;
 
-    tmp = await getInt('SETTING_IsNeedMessageNotifications');
-    _persistentSetting_showMessageNotifications = tmp != null && tmp != 0;
-    if(tmp == null){
-      _persistentSetting_showMessageNotifications = true;
-    }
+    tmp = prefs.getInt('SETTING_IsNeedMessageNotifications');
+    _persistentSetting_showMessageNotifications = tmp != null ? tmp != 0 : true;
 
-    tmp = await getInt('SETTING_EnableToOfficeToggler');
+    tmp = prefs.getInt('SETTING_IsNeedOfferedGradeNotifications');
+    _persistentSetting_showOfferedGradeNotifications = tmp != null ? tmp != 0 : true;
+
+    tmp = prefs.getInt('SETTING_EnableToOfficeToggler');
     _persistentSetting_enableToOfficeToggler = tmp != null ? tmp != 0 : true;
 
-    tmp = await getInt('SETTING_ShowToOfficeSchedule');
+    tmp = prefs.getInt('SETTING_ShowToOfficeSchedule');
     _persistentSetting_showToOfficeSchedule = tmp != null ? tmp != 0 : true;
 
-    tmp = await getInt('SETTING_ShowPeriodsInCalendar');
+    tmp = prefs.getInt('SETTING_ShowPeriodsInCalendar');
     _persistentSetting_showPeriodsInCalendar = tmp != null ? tmp != 0 : true;
 
-    tmp = await getInt('SETTING_NeedHaptics');
-    _persistentSetting_needBetterHaptics = tmp != null && tmp != 0;
-    if(tmp == null){
-      _persistentSetting_needBetterHaptics = true;
-    }
+    tmp = prefs.getInt('SETTING_NeedHaptics');
+    _persistentSetting_needBetterHaptics = tmp != null ? tmp != 0 : true;
 
-    tmp = await getInt('SETTING_EnablePaymentColoring');
+    tmp = prefs.getInt('SETTING_EnablePaymentColoring');
     _persistentSetting_enablePaymentColoring = tmp != null && tmp != 0;
 
-    _persistentSetting_tutorialStatus = await getString('SETTING_TutorialStatus');
-    _cachedCreditProgressJson = await getString('CACHED_CreditProgressJson');
-    _lastSeenChangelogVersion = await getString('LastSeenChangelogVersion');
+    tmp = prefs.getInt('SETTING_DataSavingMode');
+    _persistentSetting_dataSavingMode = tmp != null && tmp != 0;
 
-    tmp = await getInt('SETTING_UserWeekOffset');
+    _persistentSetting_tutorialStatus = prefs.getString('SETTING_TutorialStatus');
+    _lastSeenChangelogVersion = prefs.getString('LastSeenChangelogVersion');
+
+    tmp = prefs.getInt('SETTING_UserWeekOffset');
     _persistentSetting_weekOffset = tmp ?? 0;
 
-    tmp = await getInt('SETTING_UserSelectedLanguage');
+    tmp = prefs.getInt('SETTING_UserSelectedLanguage');
     _persistentSetting_userSelectedLanguage = tmp ?? -1;
 
-    _persistentSetting_userSelectedLanguageCode = await getString('SETTING_UserSelectedLanguageCode');
+    _persistentSetting_userSelectedLanguageCode = prefs.getString('SETTING_UserSelectedLanguageCode');
 
-    _selectedTermId = await getString('SELECTED_TermId');
-    _selectedTermName = await getString('SELECTED_TermName');
-    _cachedTermsList = await getStringList('CACHED_TermsList') ?? [];
-    _cachedPetitionTemplatesRaw = await getStringList('CACHED_PetitionTemplates') ?? [];
-    _cachedSubmittedPetitionsRaw = await getStringList('CACHED_SubmittedPetitions') ?? [];
-    _cachedStartedPetitionsRaw = await getStringList('CACHED_StartedPetitions') ?? [];
-    _cachedUserAvatarBase64 = await getString('USER_CachedAvatarBase64');
+    _selectedTermId = prefs.getString('SELECTED_TermId');
+    _selectedTermName = prefs.getString('SELECTED_TermName');
+    _cachedTermsList = prefs.getStringList('CACHED_TermsList') ?? [];
+
+    // SEC-03+: Minden személyes, tanulmányi, pénzügyi, levelezési, kérvény és kérdőív gyorsítótár titkosítva
+    _cachedCreditProgressJson = await migratePlainStr('CACHED_CreditProgressJson', 'sec_CACHED_CreditProgressJson');
+    _cachedPetitionTemplatesRaw = await migratePlainList('CACHED_PetitionTemplates', 'sec_CACHED_PetitionTemplates');
+    _cachedSubmittedPetitionsRaw = await migratePlainList('CACHED_SubmittedPetitions', 'sec_CACHED_SubmittedPetitions');
+    _cachedStartedPetitionsRaw = await migratePlainList('CACHED_StartedPetitions', 'sec_CACHED_StartedPetitions');
+    _cachedPetitionCountsRaw = await readSec('sec_CACHED_PetitionCounts');
+    _cachedActiveQuestionnairesRaw = await readSec('sec_CACHED_ActiveQuestionnaires');
+    _cachedFinishedQuestionnairesRaw = await readSec('sec_CACHED_FinishedQuestionnaires');
+    _cachedDashboardTasksRaw = await readSec('sec_CACHED_DashboardTasks');
+    _cachedTaskCountsRaw = await readSec('sec_CACHED_TaskCounts');
+    _cachedOfferedGradesRaw = await readSec('sec_CACHED_OfferedGrades');
+    _cachedCustomEventsRaw = await readSec('sec_USER_CustomCalendarEvents');
+    _cachedCalendarWeeksRaw = await readSec('sec_CACHED_CalendarWeeks');
+    _cachedMarkbookJson = await readSec('sec_CACHED_MarkbookData');
+    _cachedPeriodsJson = await readSec('sec_CACHED_PeriodsData');
+    _cachedPaymentsJson = await readSec('sec_CACHED_PaymentsData');
+    _cachedMailsJson = await readSec('sec_CACHED_MailsData');
+    _cachedMailContentMapRaw = await readSec('sec_CACHED_MailContentMap');
+    _cachedCourseDetailsMapRaw = await readSec('sec_CACHED_CourseDetailsMap');
+    _cachedRegPlannerDraftsRaw = await readSec('sec_REG_PlannerDrafts');
+    _cachedRegCatalogRaw = await readSec('sec_REG_CatalogCache');
+
+    _cachedUserAvatarBase64 = await migratePlainStr('USER_CachedAvatarBase64', 'sec_USER_CachedAvatarBase64');
     if (_cachedUserAvatarBase64 != null && _cachedUserAvatarBase64!.isNotEmpty) {
       try {
         _cachedAvatarBytes = conv.base64Decode(_cachedUserAvatarBase64!);
@@ -394,59 +510,245 @@ class DataCache{
     } else {
       _cachedAvatarBytes = null;
     }
-    _cachedFallbackColor = await getString('USER_FallbackAvatarColor');
-    // SEC-03: Érzékeny személyes és banki adatok titkosított betöltése és azonnali migrációja
-    _cachedPersonalDataRaw = await _migrateLegacyPlainKey('USER_PersonalDataRaw', 'sec_USER_PersonalDataRaw');
-    _cachedPersonalContactsRaw = await _migrateLegacyPlainKey('USER_PersonalContactsRaw', 'sec_USER_PersonalContactsRaw');
-    _cachedPersonalDocumentsRaw = await _migrateLegacyPlainKey('USER_PersonalDocumentsRaw', 'sec_USER_PersonalDocumentsRaw');
-    _cachedStudentCardRaw = await _migrateLegacyPlainKey('USER_StudentCardRaw', 'sec_USER_StudentCardRaw');
-    _cachedBankAccountRaw = await _migrateLegacyPlainKey('USER_BankAccountRaw', 'sec_USER_BankAccountRaw');
-    _accountCollectiveBankAccount = await _migrateLegacyPlainKey('ACCOUNT_CollectiveBankAccount', 'sec_ACCOUNT_CollectiveBankAccount');
-    _cachedProfileSettingsRaw = await getString('USER_ProfileSettingsRaw');
-    _cachedStorageDashboardRaw = await getString('STORAGE_DashboardRaw');
-    _cachedStorageForStudentDocsRaw = await getStringList('STORAGE_ForStudentDocs') ?? [];
-    _cachedStorageByStudentDocsRaw = await getStringList('STORAGE_ByStudentDocs') ?? [];
-    _cachedStorageTrDocsRaw = await getStringList('STORAGE_TrDocs') ?? [];
-    _studentTrainingId = await getString('STUDENT_TrainingId');
-    _userNickname = await getString('USER_Nickname');
-    final nickVis = await getInt('USER_IsNicknameVisible');
+    _cachedFallbackColor = prefs.getString('USER_FallbackAvatarColor');
+
+    _cachedPersonalDataRaw = await migratePlainStr('USER_PersonalDataRaw', 'sec_USER_PersonalDataRaw');
+    _cachedPersonalContactsRaw = await migratePlainStr('USER_PersonalContactsRaw', 'sec_USER_PersonalContactsRaw');
+    _cachedPersonalDocumentsRaw = await migratePlainStr('USER_PersonalDocumentsRaw', 'sec_USER_PersonalDocumentsRaw');
+    _cachedStudentCardRaw = await migratePlainStr('USER_StudentCardRaw', 'sec_USER_StudentCardRaw');
+    _cachedBankAccountRaw = await migratePlainStr('USER_BankAccountRaw', 'sec_USER_BankAccountRaw');
+    _accountCollectiveBankAccount = await migratePlainStr('ACCOUNT_CollectiveBankAccount', 'sec_ACCOUNT_CollectiveBankAccount');
+    _cachedProfileSettingsRaw = await migratePlainStr('USER_ProfileSettingsRaw', 'sec_USER_ProfileSettingsRaw');
+    _cachedStorageDashboardRaw = await migratePlainStr('STORAGE_DashboardRaw', 'sec_STORAGE_DashboardRaw');
+    _cachedStorageForStudentDocsRaw = await migratePlainList('STORAGE_ForStudentDocs', 'sec_STORAGE_ForStudentDocs');
+    _cachedStorageByStudentDocsRaw = await migratePlainList('STORAGE_ByStudentDocs', 'sec_STORAGE_ByStudentDocs');
+    _cachedStorageTrDocsRaw = await migratePlainList('STORAGE_TrDocs', 'sec_STORAGE_TrDocs');
+
+    // Bankszámla egyenleg migráció titkosított tárolóba
+    final balJson = await readSec('sec_ACCOUNT_BalanceJson');
+    if (balJson != null && balJson.isNotEmpty) {
+      try {
+        final dec = conv.jsonDecode(balJson);
+        _accountBalance = (dec['balance'] as num?)?.toDouble();
+        _accountBalanceCurrency = dec['currency']?.toString() ?? 'HUF';
+      } catch (_) {}
+    } else if (prefs.containsKey('ACCOUNT_Balance')) {
+      _accountBalance = prefs.getDouble('ACCOUNT_Balance');
+      _accountBalanceCurrency = prefs.getString('ACCOUNT_BalanceCurrency') ?? 'HUF';
+      if (_accountBalance != null) {
+        await _writeSecure('sec_ACCOUNT_BalanceJson', conv.jsonEncode({
+          'balance': _accountBalance,
+          'currency': _accountBalanceCurrency,
+        }));
+      }
+    }
+    if (prefs.containsKey('ACCOUNT_Balance')) await prefs.remove('ACCOUNT_Balance');
+    if (prefs.containsKey('ACCOUNT_BalanceCurrency')) await prefs.remove('ACCOUNT_BalanceCurrency');
+
+    // Régi sima gyorsítótár kulcsok egyszeri biztonságos átemelése titkosított tárba
+    await _migrateLegacyIndexedCaches(prefs);
+
+    _studentTrainingId = prefs.getString('STUDENT_TrainingId');
+    _userNickname = prefs.getString('USER_Nickname');
+    final nickVis = prefs.getInt('USER_IsNicknameVisible');
     _isNicknameVisible = nickVis != null ? nickVis != 0 : false;
-    final loginVis = await getInt('USER_IsLoginNameVisible');
+    final loginVis = prefs.getInt('USER_IsLoginNameVisible');
     _isLoginNameVisible = loginVis != null ? loginVis != 0 : true;
 
-    tmp = await getInt('CONFIG_IsInstalledFromGPlay');
+    tmp = prefs.getInt('CONFIG_IsInstalledFromGPlay');
     _permanentConfiguration_isInstalledFromGooglePlay = tmp ?? 0;
 
+    _languageJsonSupportedLangs = prefs.getStringList('LANGUAGE_DownloadedSupportedLangs') ?? [];
+    _languageJsonBatch = prefs.getStringList('LANGUAGE_DownloadedLanguagesJsonBatch') ?? [];
 
-    _languageJsonSupportedLangs = await getStringList('LANGUAGE_DownloadedSupportedLangs') ?? [];
-    _languageJsonBatch = await getStringList('LANGUAGE_DownloadedLanguagesJsonBatch') ?? [];
+    _icsLocationPath = prefs.getString('ICS_FileLocation') ?? '';
 
-    _icsLocationPath = await getString('ICS_FileLocation') ?? '';
-
-    tmp = await getInt('ICS_HasIcsUpload');
+    tmp = prefs.getInt('ICS_HasIcsUpload');
     _icsIsUploaded = tmp != null && tmp != 0;
 
-    final fs = await getDouble('FontScale');
+    final fs = prefs.getDouble('FontScale');
     _fontScale = fs ?? 1.0;
 
-    _accountBalance = await getDouble('ACCOUNT_Balance');
-    _accountBalanceCurrency = await getString('ACCOUNT_BalanceCurrency') ?? 'HUF';
-    _accountCollectiveBankAccount = await getString('ACCOUNT_CollectiveBankAccount');
-    final unread = await getInt('CachedMailsUnread');
+    final unread = prefs.getInt('CachedMailsUnread');
     _unreadMailCount = unread ?? 0;
+    if (_cachedMailsJson != null && _cachedMailsJson!.isNotEmpty) {
+      try {
+        final mDec = conv.jsonDecode(_cachedMailsJson!);
+        if (mDec is Map && mDec['unread'] is int) {
+          _unreadMailCount = mDec['unread'] as int;
+        }
+      } catch (_) {}
+    }
 
-    final syncInt = await getInt('SETTING_BackgroundSyncInterval');
+    final syncInt = prefs.getInt('SETTING_BackgroundSyncInterval');
     _backgroundSyncIntervalMinutes = syncInt ?? 15;
-    final syncWifi = await getInt('SETTING_BackgroundSyncWifiOnly');
+    final syncWifi = prefs.getInt('SETTING_BackgroundSyncWifiOnly');
     _backgroundSyncWifiOnly = syncWifi == 1;
-    final syncEn = await getInt('SETTING_BackgroundSyncEnabled');
+    final syncEn = prefs.getInt('SETTING_BackgroundSyncEnabled');
     _backgroundSyncEnabled = syncEn != 0;
 
-    final wSync = await getInt('SETTING_WidgetBackgroundSyncEnabled');
+    final wSync = prefs.getInt('SETTING_WidgetBackgroundSyncEnabled');
     _persistentSetting_widgetBackgroundSyncEnabled = wSync == null || wSync != 0;
 
-    final seasonal = await getInt('SETTING_SeasonalThemeEnabled');
+    final seasonal = prefs.getInt('SETTING_SeasonalThemeEnabled');
     _persistentSetting_seasonalThemeEnabled = seasonal != null && seasonal != 0;
+  }
+
+  Future<void> _migrateLegacyIndexedCaches(SharedPreferences prefs) async {
+    // Migrate Markbook if sec blob empty
+    if ((_cachedMarkbookJson ?? '').isEmpty) {
+      final len = prefs.getInt('CachedMarkbookLength') ?? 0;
+      if (len > 0) {
+        final entries = <String>[];
+        for (int i = 0; i < len; i++) {
+          final v = prefs.getString('CachedMarkbook_$i');
+          if (v != null) entries.add(v);
+        }
+        if (entries.isNotEmpty) {
+          final rawTime = prefs.getString('MarkbookCacheTime');
+          final timeMs = rawTime != null ? (DateTime.tryParse(rawTime)?.millisecondsSinceEpoch ?? DateTime.now().millisecondsSinceEpoch) : DateTime.now().millisecondsSinceEpoch;
+          final termId = prefs.getString('MarkbookCacheTermId') ?? (_selectedTermId ?? '');
+          await setCachedMarkbookRaw(conv.jsonEncode({
+            'termId': termId,
+            'cacheTimeMs': timeMs,
+            'entries': entries,
+          }));
+        }
+      }
+    }
+
+    // Migrate Periods if sec blob empty
+    if ((_cachedPeriodsJson ?? '').isEmpty) {
+      final len = prefs.getInt('CachedPeriodsLength') ?? 0;
+      if (len > 0) {
+        final entries = <String>[];
+        for (int i = 0; i < len; i++) {
+          final v = prefs.getString('CachedPeriods_$i');
+          if (v != null) entries.add(v);
+        }
+        if (entries.isNotEmpty) {
+          final rawTime = prefs.getString('PeriodsCacheTime');
+          final timeMs = rawTime != null ? (DateTime.tryParse(rawTime)?.millisecondsSinceEpoch ?? DateTime.now().millisecondsSinceEpoch) : DateTime.now().millisecondsSinceEpoch;
+          final termId = prefs.getString('PeriodsCacheTermId') ?? (_selectedTermId ?? '');
+          await setCachedPeriodsRaw(conv.jsonEncode({
+            'termId': termId,
+            'cacheTimeMs': timeMs,
+            'entries': entries,
+          }));
+        }
+      }
+    }
+
+    // Migrate Payments if sec blob empty
+    if ((_cachedPaymentsJson ?? '').isEmpty) {
+      final len = prefs.getInt('CachedPaymentsLength') ?? 0;
+      if (len > 0) {
+        final entries = <String>[];
+        for (int i = 0; i < len; i++) {
+          final v = prefs.getString('CachedPayments_$i');
+          if (v != null) entries.add(v);
+        }
+        if (entries.isNotEmpty) {
+          final rawTime = prefs.getString('PaymentsCacheTime');
+          final timeMs = rawTime != null ? (DateTime.tryParse(rawTime)?.millisecondsSinceEpoch ?? DateTime.now().millisecondsSinceEpoch) : DateTime.now().millisecondsSinceEpoch;
+          await setCachedPaymentsRaw(conv.jsonEncode({
+            'cacheTimeMs': timeMs,
+            'entries': entries,
+          }));
+        }
+      }
+    }
+
+    // Migrate Mails if sec blob empty
+    if ((_cachedMailsJson ?? '').isEmpty) {
+      final len = prefs.getInt('CachedMailsLength') ?? 0;
+      if (len > 0) {
+        final entries = <String>[];
+        for (int i = 0; i < len; i++) {
+          final v = prefs.getString('CachedMails_$i');
+          if (v != null) entries.add(v);
+        }
+        if (entries.isNotEmpty) {
+          final rawTime = prefs.getString('MailCacheTime');
+          final timeMs = rawTime != null ? (DateTime.tryParse(rawTime)?.millisecondsSinceEpoch ?? DateTime.now().millisecondsSinceEpoch) : DateTime.now().millisecondsSinceEpoch;
+          await setCachedMailsRaw(conv.jsonEncode({
+            'unread': prefs.getInt('CachedMailsUnread') ?? 0,
+            'total': prefs.getInt('CachedMailsTotal') ?? entries.length,
+            'cacheTimeMs': timeMs,
+            'entries': entries,
+          }));
+        }
+      }
+    }
+
+    // Migrate Calendar weeks if sec blob empty
+    if ((_cachedCalendarWeeksRaw ?? '').isEmpty) {
+      final weeksMap = <String, dynamic>{};
+      final keys = prefs.getKeys().toList();
+      for (final k in keys) {
+        final m = RegExp(r'^PermanentCalendar_w(-?\d+)_len$').firstMatch(k);
+        if (m != null) {
+          final wStr = m.group(1)!;
+          final len = prefs.getInt(k) ?? 0;
+          if (len > 0) {
+            final entries = <String>[];
+            for (int i = 0; i < len; i++) {
+              final v = prefs.getString('PermanentCalendar_w${wStr}_$i');
+              if (v != null) entries.add(v);
+            }
+            if (entries.isNotEmpty) {
+              weeksMap['w$wStr'] = {
+                'termId': prefs.getString('PermanentCalendar_w${wStr}_term') ?? (_selectedTermId ?? ''),
+                'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
+                'entries': entries,
+              };
+            }
+          }
+        }
+      }
+      if (!weeksMap.containsKey('w1')) {
+        final len = prefs.getInt('CachedCalendarLength') ?? 0;
+        if (len > 0) {
+          final entries = <String>[];
+          for (int i = 0; i < len; i++) {
+            final v = prefs.getString('CachedCalendar_$i');
+            if (v != null) entries.add(v);
+          }
+          if (entries.isNotEmpty) {
+            weeksMap['w1'] = {
+              'termId': prefs.getString('CalendarCacheTermId') ?? (_selectedTermId ?? ''),
+              'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
+              'entries': entries,
+            };
+          }
+        }
+      }
+      if (weeksMap.isNotEmpty) {
+        await setCachedCalendarWeeksRaw(conv.jsonEncode(weeksMap));
+      }
+    }
+
+    // Clean up legacy plaintext indexed keys
+    for (final k in prefs.getKeys().toList()) {
+      if (k.startsWith('CachedCalendar') ||
+          k.startsWith('PermanentCalendar_') ||
+          k.startsWith('CachedMarkbook') ||
+          k.startsWith('CachedPayments') ||
+          k.startsWith('CachedPeriods') ||
+          k.startsWith('CachedMails_') ||
+          k == 'CachedMailsLength' ||
+          k == 'CachedMailsTotal' ||
+          k == 'CalendarCacheTermId' ||
+          k == 'CalendarCacheTime' ||
+          k == 'MarkbookCacheTime' ||
+          k == 'MarkbookCacheTermId' ||
+          k == 'PaymentsCacheTime' ||
+          k == 'PeriodsCacheTime' ||
+          k == 'PeriodsCacheTermId' ||
+          k == 'MailCacheTime') {
+        await prefs.remove(k);
+      }
+    }
   }
 
   static Future<void> loadThemeOnly()async{
@@ -460,11 +762,24 @@ class DataCache{
     await saveString('Username', value.toString());
   }
 
-  // A kritikus adatoknak (jelszó, token, banki/személyes adatok) hardveresen titkosított Secure Storage
+  // A kritikus adatoknak (jelszó, token, banki/személyes/tanulmányi adatok) hardveresen titkosított Secure Storage
   static const _legacySecureStorage = FlutterSecureStorage();
   static const _secureStorage = FlutterSecureStorage(
     aOptions: AndroidOptions(encryptedSharedPreferences: true),
   );
+
+  static Future<void> _writeSecure(String key, String? value) async {
+    if (value == null || value.isEmpty) {
+      try {
+        await _secureStorage.delete(key: key);
+      } catch (_) {}
+      try {
+        await _legacySecureStorage.delete(key: key);
+      } catch (_) {}
+    } else {
+      await _secureStorage.write(key: key, value: value);
+    }
+  }
 
   static Future<String?> _readSecure(String key) async {
     String? val;
@@ -483,20 +798,6 @@ class DataCache{
     return val;
   }
 
-  static Future<String?> _migrateLegacyPlainKey(String plainKey, String secKey) async {
-    String? val = await _readSecure(secKey);
-    if (val == null || val.isEmpty) {
-      val = await getString(plainKey);
-      if (val != null && val.isNotEmpty) {
-        await _secureStorage.write(key: secKey, value: val);
-      }
-    }
-    final prefs = await SharedPreferences.getInstance();
-    if (prefs.containsKey(plainKey)) {
-      await prefs.remove(plainKey);
-    }
-    return val;
-  }
   // PASSWORD HANDLING:
 
 
@@ -591,11 +892,41 @@ class DataCache{
     _instance._sessionCookieName = null;
     _instance._cachedDeviceCookie = null;
     _instance._stickyServerId = null;
+    _instance._accountBalance = null;
+    _instance._accountBalanceCurrency = null;
+    _instance._accountCollectiveBankAccount = null;
+    _instance._cachedCustomEventsRaw = null;
+    _instance._cachedCalendarWeeksRaw = null;
+    _instance._cachedMarkbookJson = null;
+    _instance._cachedPeriodsJson = null;
+    _instance._cachedPaymentsJson = null;
+    _instance._cachedMailsJson = null;
+    _instance._cachedMailContentMapRaw = null;
+    _instance._cachedCourseDetailsMapRaw = null;
+    _instance._cachedCreditProgressJson = null;
+    _instance._cachedRegPlannerDraftsRaw = null;
+    _instance._cachedRegCatalogRaw = null;
+    _instance._cachedPetitionTemplatesRaw = [];
+    _instance._cachedSubmittedPetitionsRaw = [];
+    _instance._cachedStartedPetitionsRaw = [];
+    _instance._cachedPetitionCountsRaw = null;
+    _instance._cachedActiveQuestionnairesRaw = null;
+    _instance._cachedFinishedQuestionnairesRaw = null;
+    _instance._cachedDashboardTasksRaw = null;
+    _instance._cachedTaskCountsRaw = null;
+    _instance._cachedOfferedGradesRaw = null;
+    _instance._cachedUserAvatarBase64 = null;
+    _instance._cachedAvatarBytes = null;
     _instance._cachedPersonalDataRaw = null;
     _instance._cachedPersonalContactsRaw = null;
     _instance._cachedPersonalDocumentsRaw = null;
     _instance._cachedStudentCardRaw = null;
     _instance._cachedBankAccountRaw = null;
+    _instance._cachedProfileSettingsRaw = null;
+    _instance._cachedStorageDashboardRaw = null;
+    _instance._cachedStorageForStudentDocsRaw = [];
+    _instance._cachedStorageByStudentDocsRaw = [];
+    _instance._cachedStorageTrDocsRaw = [];
     await _secureStorage.deleteAll();
   }
 
@@ -617,11 +948,31 @@ class DataCache{
   static Future<bool> checkAndRefreshNetwork() async {
     try {
       final connResults = await Connectivity().checkConnectivity();
-      _instance._hasNetwork = connResults.any((r) => r != ConnectivityResult.none);
+      _instance._updateConnectivity(connResults);
     } catch (_) {
       _instance._hasNetwork = true;
     }
     return _instance._hasNetwork;
+  }
+
+  static bool isWifiConnected() => _instance._hasWifiOrEthernet;
+  static bool isCellularOnly() => _instance._hasNetwork && !_instance._hasWifiOrEthernet;
+
+  static bool getDataSavingMode() => _instance._persistentSetting_dataSavingMode;
+  static Future<void> setDataSavingMode(bool value) async {
+    _instance._persistentSetting_dataSavingMode = value;
+    await saveInt('SETTING_DataSavingMode', value ? 1 : 0);
+  }
+
+  /// Wi-Fi / Ethernet esetén az adatforgalom-kímélő mód automatikusan szünetel.
+  static bool isDataSavingActiveNow() {
+    return _instance._persistentSetting_dataSavingMode && !_instance._hasWifiOrEthernet;
+  }
+
+  /// Csak akkor engedélyez automatikus (háttér / induló) hálózati frissítést,
+  /// ha van hálózat és mobilnetes adatforgalom-kímélő mód nincs aktív állapotban.
+  static bool isAutoNetworkAllowed() {
+    return _instance._hasNetwork && !isDataSavingActiveNow();
   }
 
   static bool? getHasLogin(){return _instance._hasLogin;}
@@ -665,9 +1016,16 @@ class DataCache{
   static Future<void> setAccountBalance(double? value, {String currency = 'HUF'}) async {
     _instance._accountBalance = value;
     _instance._accountBalanceCurrency = currency;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('ACCOUNT_Balance');
+    await prefs.remove('ACCOUNT_BalanceCurrency');
     if (value != null) {
-      await saveDouble('ACCOUNT_Balance', value);
-      await saveString('ACCOUNT_BalanceCurrency', currency);
+      await _writeSecure('sec_ACCOUNT_BalanceJson', conv.jsonEncode({
+        'balance': value,
+        'currency': currency,
+      }));
+    } else {
+      await _writeSecure('sec_ACCOUNT_BalanceJson', null);
     }
   }
 
@@ -757,6 +1115,12 @@ class DataCache{
     await saveInt('SETTING_IsNeedMessageNotifications', value ?? 1);
   }
 
+  static bool? getNeedOfferedGradeNotifications(){return _instance._persistentSetting_showOfferedGradeNotifications;}
+  static Future<void> setNeedOfferedGradeNotifications(int? value) async{
+    _instance._persistentSetting_showOfferedGradeNotifications = value != null && value != 0;
+    await saveInt('SETTING_IsNeedOfferedGradeNotifications', value ?? 1);
+  }
+
   static int getBackgroundSyncInterval() => _instance._backgroundSyncIntervalMinutes;
   static Future<void> setBackgroundSyncInterval(int minutes) async {
     _instance._backgroundSyncIntervalMinutes = minutes;
@@ -785,6 +1149,12 @@ class DataCache{
           k.startsWith('CachedPayments_') ||
           k.startsWith('CachedPeriods_') ||
           k.startsWith('CachedMails_') ||
+          k.startsWith('room_') ||
+          k.startsWith('teacher_') ||
+          k.startsWith('type_') ||
+          k.startsWith('code_') ||
+          k.startsWith('CACHED_') ||
+          k.startsWith('STORAGE_') ||
           k == 'CachedMarkbook' ||
           k == 'CachedCalendar' ||
           k == 'CachedPayments' ||
@@ -799,15 +1169,65 @@ class DataCache{
           k == 'PeriodsCacheTermId' ||
           k == 'MailCacheTime' ||
           k == 'LastKnownTopMailId' ||
+          k == 'NOTIF_SentMailIds' ||
+          k == 'NOTIF_SentOfferedGradeIds' ||
           k == 'HasCachedMarkbook' ||
           k == 'HasCachedCalendar' ||
           k == 'HasCachedPayments' ||
           k == 'HasCachedPeriods' ||
           k == 'HasCachedMail' ||
           k == 'CachedTermsList' ||
-          k == 'CachedMailsUnread') {
+          k == 'CachedMailsUnread' ||
+          k == 'ACCOUNT_Balance' ||
+          k == 'ACCOUNT_BalanceCurrency' ||
+          k == 'ACCOUNT_CollectiveBankAccount' ||
+          k == 'USER_CachedAvatarBase64' ||
+          k == 'USER_PersonalDataRaw' ||
+          k == 'USER_PersonalContactsRaw' ||
+          k == 'USER_PersonalDocumentsRaw' ||
+          k == 'USER_StudentCardRaw' ||
+          k == 'USER_BankAccountRaw' ||
+          k == 'USER_ProfileSettingsRaw') {
         await prefs.remove(k);
       }
+    }
+    const secCacheKeys = <String>[
+      'sec_USER_CustomCalendarEvents',
+      'sec_CACHED_CalendarWeeks',
+      'sec_CACHED_MarkbookData',
+      'sec_CACHED_PeriodsData',
+      'sec_CACHED_PaymentsData',
+      'sec_CACHED_MailsData',
+      'sec_CACHED_MailContentMap',
+      'sec_CACHED_CourseDetailsMap',
+      'sec_CACHED_CreditProgressJson',
+      'sec_REG_PlannerDrafts',
+      'sec_REG_CatalogCache',
+      'sec_CACHED_PetitionTemplates',
+      'sec_CACHED_SubmittedPetitions',
+      'sec_CACHED_StartedPetitions',
+      'sec_CACHED_PetitionCounts',
+      'sec_CACHED_ActiveQuestionnaires',
+      'sec_CACHED_FinishedQuestionnaires',
+      'sec_CACHED_DashboardTasks',
+      'sec_CACHED_TaskCounts',
+      'sec_CACHED_OfferedGrades',
+      'sec_USER_CachedAvatarBase64',
+      'sec_USER_PersonalDataRaw',
+      'sec_USER_PersonalContactsRaw',
+      'sec_USER_PersonalDocumentsRaw',
+      'sec_USER_StudentCardRaw',
+      'sec_USER_BankAccountRaw',
+      'sec_USER_ProfileSettingsRaw',
+      'sec_ACCOUNT_CollectiveBankAccount',
+      'sec_ACCOUNT_BalanceJson',
+      'sec_STORAGE_DashboardRaw',
+      'sec_STORAGE_ForStudentDocs',
+      'sec_STORAGE_ByStudentDocs',
+      'sec_STORAGE_TrDocs',
+    ];
+    for (final k in secCacheKeys) {
+      await _secureStorage.delete(key: k);
     }
     _instance._hasCachedCalendar = false;
     _instance._hasCachedMarkbook = false;
@@ -816,6 +1236,41 @@ class DataCache{
     _instance._hasCachedMail = false;
     _instance._cachedTermsList = [];
     _instance._unreadMailCount = 0;
+    _instance._accountBalance = null;
+    _instance._accountBalanceCurrency = null;
+    _instance._accountCollectiveBankAccount = null;
+    _instance._cachedCustomEventsRaw = null;
+    _instance._cachedCalendarWeeksRaw = null;
+    _instance._cachedMarkbookJson = null;
+    _instance._cachedPeriodsJson = null;
+    _instance._cachedPaymentsJson = null;
+    _instance._cachedMailsJson = null;
+    _instance._cachedMailContentMapRaw = null;
+    _instance._cachedCourseDetailsMapRaw = null;
+    _instance._cachedCreditProgressJson = null;
+    _instance._cachedRegPlannerDraftsRaw = null;
+    _instance._cachedRegCatalogRaw = null;
+    _instance._cachedPetitionTemplatesRaw = [];
+    _instance._cachedSubmittedPetitionsRaw = [];
+    _instance._cachedStartedPetitionsRaw = [];
+    _instance._cachedPetitionCountsRaw = null;
+    _instance._cachedActiveQuestionnairesRaw = null;
+    _instance._cachedFinishedQuestionnairesRaw = null;
+    _instance._cachedDashboardTasksRaw = null;
+    _instance._cachedTaskCountsRaw = null;
+    _instance._cachedOfferedGradesRaw = null;
+    _instance._cachedUserAvatarBase64 = null;
+    _instance._cachedAvatarBytes = null;
+    _instance._cachedPersonalDataRaw = null;
+    _instance._cachedPersonalContactsRaw = null;
+    _instance._cachedPersonalDocumentsRaw = null;
+    _instance._cachedStudentCardRaw = null;
+    _instance._cachedBankAccountRaw = null;
+    _instance._cachedProfileSettingsRaw = null;
+    _instance._cachedStorageDashboardRaw = null;
+    _instance._cachedStorageForStudentDocsRaw = [];
+    _instance._cachedStorageByStudentDocsRaw = [];
+    _instance._cachedStorageTrDocsRaw = [];
   }
 
   static bool getEnableToOfficeToggler() => _instance._persistentSetting_enableToOfficeToggler ?? true;
@@ -854,11 +1309,9 @@ class DataCache{
   static String? getCachedCreditProgressJson() => _instance._cachedCreditProgressJson;
   static Future<void> setCachedCreditProgressJson(String? json) async {
     _instance._cachedCreditProgressJson = json;
-    if (json == null) {
-      await (await SharedPreferences.getInstance()).remove('CACHED_CreditProgressJson');
-    } else {
-      await saveString('CACHED_CreditProgressJson', json);
-    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('CACHED_CreditProgressJson');
+    await _writeSecure('sec_CACHED_CreditProgressJson', json);
   }
 
   static String? getLastSeenChangelogVersion() => _instance._lastSeenChangelogVersion;
@@ -921,19 +1374,25 @@ class DataCache{
   static List<String> getCachedPetitionTemplatesRaw() => _instance._cachedPetitionTemplatesRaw;
   static Future<void> setCachedPetitionTemplatesRaw(List<String> value) async {
     _instance._cachedPetitionTemplatesRaw = value;
-    await saveStringList('CACHED_PetitionTemplates', value);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('CACHED_PetitionTemplates');
+    await _writeSecure('sec_CACHED_PetitionTemplates', value.isEmpty ? null : conv.jsonEncode(value));
   }
 
   static List<String> getCachedSubmittedPetitionsRaw() => _instance._cachedSubmittedPetitionsRaw;
   static Future<void> setCachedSubmittedPetitionsRaw(List<String> value) async {
     _instance._cachedSubmittedPetitionsRaw = value;
-    await saveStringList('CACHED_SubmittedPetitions', value);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('CACHED_SubmittedPetitions');
+    await _writeSecure('sec_CACHED_SubmittedPetitions', value.isEmpty ? null : conv.jsonEncode(value));
   }
 
   static List<String> getCachedStartedPetitionsRaw() => _instance._cachedStartedPetitionsRaw;
   static Future<void> setCachedStartedPetitionsRaw(List<String> value) async {
     _instance._cachedStartedPetitionsRaw = value;
-    await saveStringList('CACHED_StartedPetitions', value);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('CACHED_StartedPetitions');
+    await _writeSecure('sec_CACHED_StartedPetitions', value.isEmpty ? null : conv.jsonEncode(value));
   }
 
   static String? getStudentTrainingId() => _instance._studentTrainingId;
@@ -1035,12 +1494,9 @@ class DataCache{
     } else {
       _instance._cachedAvatarBytes = null;
     }
-    if (value == null || value.isEmpty) {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove('USER_CachedAvatarBase64');
-    } else {
-      await saveString('USER_CachedAvatarBase64', value);
-    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('USER_CachedAvatarBase64');
+    await _writeSecure('sec_USER_CachedAvatarBase64', value);
   }
 
   static String? getCachedFallbackColor() => _instance._cachedFallbackColor;
@@ -1117,41 +1573,416 @@ class DataCache{
   static String? getCachedProfileSettingsRaw() => _instance._cachedProfileSettingsRaw;
   static Future<void> setCachedProfileSettingsRaw(String? value) async {
     _instance._cachedProfileSettingsRaw = value;
-    if (value == null) {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove('USER_ProfileSettingsRaw');
-    } else {
-      await saveString('USER_ProfileSettingsRaw', value);
-    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('USER_ProfileSettingsRaw');
+    await _writeSecure('sec_USER_ProfileSettingsRaw', value);
   }
 
   static String? getCachedStorageDashboardRaw() => _instance._cachedStorageDashboardRaw;
   static Future<void> setCachedStorageDashboardRaw(String? value) async {
     _instance._cachedStorageDashboardRaw = value;
-    if (value == null) {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove('STORAGE_DashboardRaw');
-    } else {
-      await saveString('STORAGE_DashboardRaw', value);
-    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('STORAGE_DashboardRaw');
+    await _writeSecure('sec_STORAGE_DashboardRaw', value);
   }
 
   static List<String> getCachedStorageForStudentDocsRaw() => _instance._cachedStorageForStudentDocsRaw;
   static Future<void> setCachedStorageForStudentDocsRaw(List<String> value) async {
     _instance._cachedStorageForStudentDocsRaw = value;
-    await saveStringList('STORAGE_ForStudentDocs', value);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('STORAGE_ForStudentDocs');
+    await _writeSecure('sec_STORAGE_ForStudentDocs', value.isEmpty ? null : conv.jsonEncode(value));
   }
 
   static List<String> getCachedStorageByStudentDocsRaw() => _instance._cachedStorageByStudentDocsRaw;
   static Future<void> setCachedStorageByStudentDocsRaw(List<String> value) async {
     _instance._cachedStorageByStudentDocsRaw = value;
-    await saveStringList('STORAGE_ByStudentDocs', value);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('STORAGE_ByStudentDocs');
+    await _writeSecure('sec_STORAGE_ByStudentDocs', value.isEmpty ? null : conv.jsonEncode(value));
   }
 
   static List<String> getCachedStorageTrDocsRaw() => _instance._cachedStorageTrDocsRaw;
   static Future<void> setCachedStorageTrDocsRaw(List<String> value) async {
     _instance._cachedStorageTrDocsRaw = value;
-    await saveStringList('STORAGE_TrDocs', value);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('STORAGE_TrDocs');
+    await _writeSecure('sec_STORAGE_TrDocs', value.isEmpty ? null : conv.jsonEncode(value));
+  }
+
+  // --- Titkosított Custom Órarend & Fül-gyorsítótárak (Hardveres biztonság) ---
+
+  static String? getCachedCustomEventsRaw() => _instance._cachedCustomEventsRaw;
+  static Future<void> setCachedCustomEventsRaw(String? json) async {
+    _instance._cachedCustomEventsRaw = json;
+    await _writeSecure('sec_USER_CustomCalendarEvents', json);
+  }
+
+  static String? getCachedCalendarWeeksRaw() => _instance._cachedCalendarWeeksRaw;
+  static Future<void> setCachedCalendarWeeksRaw(String? json) async {
+    _instance._cachedCalendarWeeksRaw = json;
+    await _writeSecure('sec_CACHED_CalendarWeeks', json);
+  }
+
+  static Map<String, dynamic>? getWeekCalendarCache(int weekOffset, {String? termId}) {
+    final raw = _instance._cachedCalendarWeeksRaw;
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = conv.jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final tId = termId ?? '';
+      if (tId.isNotEmpty) {
+        final exact = decoded['$tId::w$weekOffset'];
+        if (exact is Map) return Map<String, dynamic>.from(exact);
+      }
+      final fallback = decoded['w$weekOffset'];
+      if (fallback is Map) {
+        final map = Map<String, dynamic>.from(fallback);
+        final storedTerm = map['termId']?.toString() ?? '';
+        if (tId.isEmpty || storedTerm.isEmpty || storedTerm == tId) {
+          return map;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<void> setWeekCalendarCache(int weekOffset, String termId, List<String> entries) async {
+    final Map<String, dynamic> weeksMap = {};
+    final raw = _instance._cachedCalendarWeeksRaw;
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final decoded = conv.jsonDecode(raw);
+        if (decoded is Map) {
+          decoded.forEach((k, v) {
+            weeksMap[k.toString()] = v;
+          });
+        }
+      } catch (_) {}
+    }
+    final payload = <String, dynamic>{
+      'termId': termId,
+      'cacheTimeMs': DateTime.now().millisecondsSinceEpoch,
+      'entries': entries,
+    };
+    weeksMap['w$weekOffset'] = payload;
+    if (termId.isNotEmpty) {
+      weeksMap['$termId::w$weekOffset'] = payload;
+    }
+    // Limit stored week buckets so encrypted store stays fast
+    if (weeksMap.length > 36) {
+      final sorted = weeksMap.entries.toList()
+        ..sort((a, b) {
+          final ta = (a.value is Map) ? ((a.value['cacheTimeMs'] as num?)?.toInt() ?? 0) : 0;
+          final tb = (b.value is Map) ? ((b.value['cacheTimeMs'] as num?)?.toInt() ?? 0) : 0;
+          return tb.compareTo(ta);
+        });
+      weeksMap
+        ..clear()
+        ..addEntries(sorted.take(32));
+    }
+    await setHasCachedCalendar(1);
+    await setCachedCalendarWeeksRaw(conv.jsonEncode(weeksMap));
+  }
+
+  static String? getCachedMarkbookRaw() => _instance._cachedMarkbookJson;
+  static Future<void> setCachedMarkbookRaw(String? json) async {
+    _instance._cachedMarkbookJson = json;
+    if (json != null && json.isNotEmpty) {
+      await setHasCachedMarkbook(1);
+    }
+    await _writeSecure('sec_CACHED_MarkbookData', json);
+  }
+
+  static String? getCachedPeriodsRaw() => _instance._cachedPeriodsJson;
+  static Future<void> setCachedPeriodsRaw(String? json) async {
+    _instance._cachedPeriodsJson = json;
+    if (json != null && json.isNotEmpty) {
+      await setHasCachedPeriods(1);
+    }
+    await _writeSecure('sec_CACHED_PeriodsData', json);
+  }
+
+  static String? getCachedPaymentsRaw() => _instance._cachedPaymentsJson;
+  static Future<void> setCachedPaymentsRaw(String? json) async {
+    _instance._cachedPaymentsJson = json;
+    if (json != null && json.isNotEmpty) {
+      await setHasCachedPayments(1);
+    }
+    await _writeSecure('sec_CACHED_PaymentsData', json);
+  }
+
+  static String? getCachedMailsRaw() => _instance._cachedMailsJson;
+  static Future<void> setCachedMailsRaw(String? json) async {
+    _instance._cachedMailsJson = json;
+    if (json != null && json.isNotEmpty) {
+      await setHasCachedMail(1);
+    }
+    await _writeSecure('sec_CACHED_MailsData', json);
+  }
+
+  static String? getCachedMailBody(String mailId) {
+    final raw = _instance._cachedMailContentMapRaw;
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final dec = conv.jsonDecode(raw);
+      if (dec is Map && dec[mailId] != null) {
+        return dec[mailId].toString();
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<void> setCachedMailBody(String mailId, String body) async {
+    final map = <String, String>{};
+    final raw = _instance._cachedMailContentMapRaw;
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final dec = conv.jsonDecode(raw);
+        if (dec is Map) {
+          dec.forEach((k, v) {
+            if (v != null) map[k.toString()] = v.toString();
+          });
+        }
+      } catch (_) {}
+    }
+    map.remove(mailId);
+    map[mailId] = body;
+    while (map.length > 80) {
+      map.remove(map.keys.first);
+    }
+    final encoded = conv.jsonEncode(map);
+    _instance._cachedMailContentMapRaw = encoded;
+    await _writeSecure('sec_CACHED_MailContentMap', encoded);
+  }
+
+  static Future<Map<String, String>?> getCachedCourseDetails(String courseId) async {
+    final raw = _instance._cachedCourseDetailsMapRaw;
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final dec = conv.jsonDecode(raw);
+        if (dec is Map && dec[courseId] is Map) {
+          return Map<String, String>.from(
+            (dec[courseId] as Map).map((k, v) => MapEntry(k.toString(), v?.toString() ?? '')),
+          );
+        }
+      } catch (_) {}
+    }
+    // Migráció régi SharedPreferences kulcsokról, ha léteznek még
+    final prefs = await SharedPreferences.getInstance();
+    final r = prefs.getString('room_$courseId');
+    final t = prefs.getString('teacher_$courseId');
+    final tp = prefs.getString('type_$courseId');
+    final c = prefs.getString('code_$courseId');
+    if (r != null || t != null || tp != null || c != null) {
+      final details = <String, String>{
+        'room': r ?? '',
+        'teacher': t ?? '',
+        'type': tp ?? '',
+        'code': c ?? '',
+      };
+      await setCachedCourseDetails(courseId, details);
+      await prefs.remove('room_$courseId');
+      await prefs.remove('teacher_$courseId');
+      await prefs.remove('type_$courseId');
+      await prefs.remove('code_$courseId');
+      return details;
+    }
+    return null;
+  }
+
+  static Future<void> setCachedCourseDetails(String courseId, Map<String, String> details) async {
+    final map = <String, Map<String, String>>{};
+    final raw = _instance._cachedCourseDetailsMapRaw;
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final dec = conv.jsonDecode(raw);
+        if (dec is Map) {
+          dec.forEach((k, v) {
+            if (v is Map) {
+              map[k.toString()] = v.map((ek, ev) => MapEntry(ek.toString(), ev?.toString() ?? ''));
+            }
+          });
+        }
+      } catch (_) {}
+    }
+    map[courseId] = details;
+    if (map.length > 200) {
+      final keysToRemove = map.keys.take(map.length - 180).toList();
+      for (final k in keysToRemove) {
+        map.remove(k);
+      }
+    }
+    final encoded = conv.jsonEncode(map);
+    _instance._cachedCourseDetailsMapRaw = encoded;
+    await _writeSecure('sec_CACHED_CourseDetailsMap', encoded);
+  }
+
+  static String? getCachedActiveQuestionnairesRaw() => _instance._cachedActiveQuestionnairesRaw;
+  static Future<void> setCachedActiveQuestionnairesRaw(String? json) async {
+    _instance._cachedActiveQuestionnairesRaw = json;
+    await _writeSecure('sec_CACHED_ActiveQuestionnaires', json);
+  }
+
+  static String? getCachedFinishedQuestionnairesRaw() => _instance._cachedFinishedQuestionnairesRaw;
+  static Future<void> setCachedFinishedQuestionnairesRaw(String? json) async {
+    _instance._cachedFinishedQuestionnairesRaw = json;
+    await _writeSecure('sec_CACHED_FinishedQuestionnaires', json);
+  }
+
+  static String? getCachedDashboardTasksRaw() => _instance._cachedDashboardTasksRaw;
+  static Future<void> setCachedDashboardTasksRaw(String? json) async {
+    _instance._cachedDashboardTasksRaw = json;
+    await _writeSecure('sec_CACHED_DashboardTasks', json);
+  }
+
+  static String? getCachedTaskCountsRaw() => _instance._cachedTaskCountsRaw;
+  static Future<void> setCachedTaskCountsRaw(String? json) async {
+    _instance._cachedTaskCountsRaw = json;
+    await _writeSecure('sec_CACHED_TaskCounts', json);
+  }
+
+  static String? getCachedOfferedGradesRaw() => _instance._cachedOfferedGradesRaw;
+  static Future<void> setCachedOfferedGradesRaw(String? json) async {
+    _instance._cachedOfferedGradesRaw = json;
+    await _writeSecure('sec_CACHED_OfferedGrades', json);
+  }
+
+  static Future<void> _notifClaimQueue = Future<void>.value();
+
+  static Future<T> _runSerializedNotifClaim<T>(Future<T> Function() action) {
+    final prev = _notifClaimQueue;
+    final next = prev.catchError((_) {}).then((_) => action());
+    _notifClaimQueue = next.then((_) {}, onError: (_) {});
+    return next;
+  }
+
+  /// Cross-isolate safe deduplication helper for incoming notifications.
+  /// Always reloads SharedPreferences so background WorkManager isolate and
+  /// foreground UI isolate never fire duplicate notifications for the same ID.
+  static Future<List<String>> _claimUnnotifiedIds({
+    required String storageKey,
+    required List<String> allIdsNewestFirst,
+    required List<String> actionableUnreadIds,
+    String? legacyCursorKey,
+    bool alertExistingOnFirstInit = false,
+    int maxHistory = 250,
+  }) {
+    return _runSerializedNotifClaim(() async {
+      final validActionable = actionableUnreadIds.where((id) => id.trim().isNotEmpty).map((id) => id.trim()).toList();
+      final validAll = allIdsNewestFirst.where((id) => id.trim().isNotEmpty).map((id) => id.trim()).toList();
+      if (validAll.isEmpty && validActionable.isEmpty) return <String>[];
+
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+
+      final hasSeededList = prefs.containsKey(storageKey);
+      final existingList = List<String>.from(prefs.getStringList(storageKey) ?? const []);
+      final seenSet = existingList.toSet();
+
+      if (!hasSeededList) {
+        final toNotifyFirstRun = <String>[];
+        if (alertExistingOnFirstInit) {
+          for (final id in validActionable) {
+            if (!toNotifyFirstRun.contains(id)) {
+              toNotifyFirstRun.add(id);
+            }
+          }
+        } else if (legacyCursorKey != null) {
+          final legacyTopId = prefs.getString(legacyCursorKey)?.trim();
+          if (legacyTopId != null && legacyTopId.isNotEmpty && validAll.contains(legacyTopId)) {
+            final actionableSet = validActionable.toSet();
+            for (final id in validAll) {
+              if (id == legacyTopId) break;
+              if (actionableSet.contains(id) && !toNotifyFirstRun.contains(id)) {
+                toNotifyFirstRun.add(id);
+              }
+            }
+          }
+        }
+
+        // Seed chronologically (oldest first -> newest last) so sliding-window trim drops oldest IDs.
+        final seeded = <String>[];
+        final seededSet = <String>{};
+        for (final id in <String>[...validActionable.reversed, ...validAll.reversed]) {
+          if (seededSet.add(id)) {
+            seeded.add(id);
+          }
+        }
+        final bounded = seeded.length > maxHistory ? seeded.sublist(seeded.length - maxHistory) : seeded;
+        await prefs.setStringList(storageKey, bounded);
+        return toNotifyFirstRun;
+      }
+
+      final toNotify = <String>[];
+      for (final id in validActionable) {
+        if (!seenSet.contains(id) && !toNotify.contains(id)) {
+          toNotify.add(id);
+        }
+      }
+
+      bool changed = false;
+      // Record newly observed IDs oldest-first so bounded trimming preserves newest entries.
+      for (final id in <String>[...validAll.reversed, ...validActionable.reversed]) {
+        if (seenSet.add(id)) {
+          existingList.add(id);
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        final bounded = existingList.length > maxHistory
+            ? existingList.sublist(existingList.length - maxHistory)
+            : existingList;
+        await prefs.setStringList(storageKey, bounded);
+      }
+      return toNotify;
+    });
+  }
+
+  static Future<List<String>> claimNewMailNotificationIds({
+    required List<String> allVisibleIdsNewestFirst,
+    required List<String> unreadIds,
+  }) {
+    return _claimUnnotifiedIds(
+      storageKey: 'NOTIF_SentMailIds',
+      allIdsNewestFirst: allVisibleIdsNewestFirst,
+      actionableUnreadIds: unreadIds,
+      legacyCursorKey: 'LastKnownTopMailId',
+      alertExistingOnFirstInit: false,
+      maxHistory: 250,
+    );
+  }
+
+  static Future<List<String>> claimNewOfferedGradeNotificationIds({
+    required List<String> allIds,
+    required List<String> pendingIds,
+  }) {
+    return _claimUnnotifiedIds(
+      storageKey: 'NOTIF_SentOfferedGradeIds',
+      allIdsNewestFirst: allIds,
+      actionableUnreadIds: pendingIds,
+      alertExistingOnFirstInit: true,
+      maxHistory: 150,
+    );
+  }
+
+  static String? getCachedPetitionCountsRaw() => _instance._cachedPetitionCountsRaw;
+  static Future<void> setCachedPetitionCountsRaw(String? json) async {
+    _instance._cachedPetitionCountsRaw = json;
+    await _writeSecure('sec_CACHED_PetitionCounts', json);
+  }
+
+  static String? getCachedRegPlannerDraftsRaw() => _instance._cachedRegPlannerDraftsRaw;
+  static Future<void> setCachedRegPlannerDraftsRaw(String? json) async {
+    _instance._cachedRegPlannerDraftsRaw = json;
+    await _writeSecure('sec_REG_PlannerDrafts', json);
+  }
+
+  static String? getCachedRegCatalogRaw() => _instance._cachedRegCatalogRaw;
+  static Future<void> setCachedRegCatalogRaw(String? json) async {
+    _instance._cachedRegCatalogRaw = json;
+    await _writeSecure('sec_REG_CatalogCache', json);
   }
 
   static String? getUserNickname() => _instance._userNickname;

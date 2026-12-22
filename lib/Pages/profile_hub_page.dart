@@ -128,7 +128,28 @@ class _ProfileHubPageState extends State<ProfileHubPage> with SingleTickerProvid
     } catch (_) {}
   }
 
-  Future<void> _fetchFreshData() async {
+  Future<void> _fetchFreshData({bool isRefresh = false}) async {
+    if (isRefresh) {
+      AppHaptics.lightImpact();
+    }
+
+    await storage.DataCache.checkAndRefreshNetwork();
+    final hasNetwork = storage.DataCache.getHasNetwork();
+    final allowAuto = storage.DataCache.isAutoNetworkAllowed();
+
+    if (!hasNetwork || (!isRefresh && !allowAuto)) {
+      if (mounted) {
+        setState(() {
+          _isLoadingDetails = false;
+          _isLoadingSettings = false;
+        });
+      }
+      if (isRefresh && !hasNetwork) {
+        Fluttertoast.showToast(msg: 'Offline mód – gyorsítótárazott profil látható.');
+      }
+      return;
+    }
+
     try {
       final userDataFuture = PersonalDataRequest.getGeneralUserData();
       final docsFuture = PersonalDataRequest.getStudentPersonalDocuments();
@@ -153,22 +174,36 @@ class _ProfileHubPageState extends State<ProfileHubPage> with SingleTickerProvid
       if (!mounted) return;
 
       setState(() {
-        _userData = results[0] as GeneralUserData?;
-        _documents = (results[1] as List<StudentPersonalDocument>?) ?? [];
-        _contacts = results[2] as StudentContacts?;
-        _bankAccount = results[3] as DefaultBankAccount?;
-        _avatarBase64 = results[4] as String?;
-        _profileSettings = results[5] as UserProfileSettings?;
-        if (_profileSettings != null) {
-          _isLoginNameVisible = _profileSettings!.isLoginNameVisible;
-          _isNicknameVisible = _profileSettings!.isNicknameVisible;
-          _nicknameController.text = _profileSettings!.nickname;
+        if (results[0] != null) {
+          _userData = results[0] as GeneralUserData?;
+        }
+        final docsRes = results[1] as List<StudentPersonalDocument>?;
+        if (docsRes != null && docsRes.isNotEmpty) {
+          _documents = docsRes;
+        }
+        if (results[2] != null) {
+          _contacts = results[2] as StudentContacts?;
+        }
+        if (results[3] != null) {
+          _bankAccount = results[3] as DefaultBankAccount?;
+        }
+        final avatarRes = results[4] as String?;
+        if (avatarRes != null && avatarRes.isNotEmpty) {
+          _avatarBase64 = avatarRes;
+        }
+        if (results[5] != null) {
+          _profileSettings = results[5] as UserProfileSettings?;
+          if (_profileSettings != null) {
+            _isLoginNameVisible = _profileSettings!.isLoginNameVisible;
+            _isNicknameVisible = _profileSettings!.isNicknameVisible;
+            _nicknameController.text = _profileSettings!.nickname;
+          }
         }
         final cList = results[6] as List<String>?;
         if (cList != null && cList.isNotEmpty) {
           _fallbackColors = cList;
         }
-        _isPasswordAllowed = (results[7] as bool?) ?? true;
+        _isPasswordAllowed = (results[7] as bool?) ?? _isPasswordAllowed;
 
         _isLoadingDetails = false;
         _isLoadingSettings = false;
@@ -314,6 +349,10 @@ class _ProfileHubPageState extends State<ProfileHubPage> with SingleTickerProvid
                         ),
                       ],
                     ),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.refresh_rounded, color: AppColors.getTheme().primary),
+                    onPressed: () => _fetchFreshData(isRefresh: true),
                   ),
                 ],
               ),

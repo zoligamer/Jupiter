@@ -49,7 +49,7 @@
                 android:textSize="12sp" />
         </LinearLayout>
 
-        <!-- Jobb oldal: Időpont pill (pl. "Most zajlik", "45 p múlva" vagy "Szabad mára 🎉") -->
+        <!-- Jobb oldal: Időpont pill + élő Chronometer -->
         <TextView
             android:id="@+id/hub_class_badge"
             android:layout_width="wrap_content"
@@ -65,6 +65,22 @@
             android:textColor="#FBBF24"
             android:textSize="10.5sp"
             android:textStyle="bold" />
+
+        <Chronometer
+            android:id="@+id/hub_class_chronometer"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/widget_pill_accent"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingLeft="10dp"
+            android:paddingTop="4dp"
+            android:paddingRight="10dp"
+            android:paddingBottom="4dp"
+            android:textColor="#FBBF24"
+            android:textSize="10.5sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
     </LinearLayout>
 
     <!-- ALSÓ SZEKCIÓ: 3 Kompakt Állapot Box (Üzenetek, Kreditek, Teendők) -->
