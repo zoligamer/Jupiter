@@ -38,28 +38,30 @@ A Jupiterrel másodpercek alatt áttekintheted az órarendedet, megnézheted a j
 ## 🌟 Legfrissebb Stabil Verzió
 
 > [!TIP]
-> ### 🚀 Jupiter v2.4.0 — Saját Órarend, Tárgyfelvétel Tervező v2, Offline-First & Natív Élő Widgetek
-> - 📅 **Saját Órarend Események:** Adj hozzá helyi különórákat, konzultációkat, edzéseket vagy egyéb eseményeket egyszeri, heti, páros/páratlan heti vagy kétheti ismétlődéssel, natív óraválasztóval és saját ikonnal — online, offline és ICS módban is!
-> - 🔮 **Tárgyfelvétel Tervező v2 (`Terv A / B` + Automata Generáló):** Korlátok nélküli teljes Neptun tantárgy-, elmaradás- és kurzusszinkron (csak megnyitásra/kattintásra tölt be), aktív félévi eredmények és státuszok áttekintése/szimulálása, több titkosított tervverzió, közös ütközésvizsgálat a saját óráiddal és automata ütközésmentes órarend-generáló!
-> - 📱 **Duolingo-stílusú Natív Kezdőképernyő Widget Motor:** Másodpercre pontos élő natív `<Chronometer>` visszaszámláló, azonnali frissítés feloldáskor (`USER_PRESENT` / `SCREEN_ON`) és órahatár-átmenetekkor (`AlarmManager`), valamint teljes háttérszinkron!
-> - 🔐 **Teljes Offline-First & Hardveres Biztonság:** Minden fő és másodlagos fül (kérdőívek, kérvények, dokumentumtár, üzenetek törzsei, időszakok, jegyek) hardveresen titkosított tárban (`EncryptedSharedPreferences`) marad meg újraindítás és hálózati hiba után is.
-> - 📶 **Wi-Fi-tudatos Adatforgalom-kímélő Mód & ICS Belépés:** Mobilneten csak a helyi gyorsítótárból tölt (Wi-Fi-n automatikusan frissül), plusz közvetlen `.ics` fájl/link importálása már a bejelentkezési képernyőről.
-> 
-> 👉 **[Kattints ide a legfrissebb v2.4.0 letöltéséhez a hivatalos oldalon!](https://zoligamer.github.io/Jupiter/)**
+> ### 🚀 Jupiter v2.5.0 — Megajánlott jegyek, okosabb értesítések, továbbfejlesztett tervező és widget
+> - 🎓 **Megajánlott jegyek:** Tekintsd meg az összes új megajánlott jegyedet egy helyen, fogadd el őket közvetlenül az appban, kövesd a korábban feldolgozott ajánlatokat, kapj értesítést az újakról (ki-/bekapcsolhatóan), és figyelmeztetést, ha egy meglévő vizsgajelentkezés hatással lehet rájuk.
+> - 📚 **Tárgyfelvétel & Tanulmányi Tervező:** Böngéssz a valós egyetemi tárgyak, kurzusok és félévek között korlátok nélkül (minta- és helyőrző adatok nélkül), nézd meg a kurzusopciókat és heti órarendeket, próbálgass jegyeket, tervezd a teljesített/sikertelen/leadott tárgyakat, és mentsd el a terveidet későbbre.
+> - 🔔 **Okosabb értesítések:** Jelöld az üzeneteket olvasottnak közvetlenül az értesítésből, némítsd vagy oldd fel a beszélgetések némítását bármikor, és élvezd a megbízhatóbb, kevesebb duplikált értesítést.
+> - 📱 **Továbbfejlesztett kezdőképernyő widget:** Kövesd egy pillantással a teljes képzési előrehaladásodat, a megszerzett és még hátralévő krediteket, az aktuális félév kreditjeit, a súlyozott átlagodat és az ösztöndíjindexedet az app megnyitása nélkül.
+> - 💬 **Gyorsabb üzenetek & pontosabb tanulmányi adatok:** Megbízhatóbb üzenetbetöltés, hosszabb beszélgetések jobb kezelése, újrapróbálkozás hiba esetén, valamint pontosabb jegy-, tárgy státusz-, kredit- és átlagszámítás.
+>
+> 👉 **[Kattints ide a legfrissebb v2.5.0 letöltéséhez a hivatalos oldalon!](https://zoligamer.github.io/Jupiter/)**
+
 
 ---
 
+
 ## 🎯 Miért éri meg a Jupitert használni?
 
-| Funkció | Mit nyújt neked? |
-| :--- | :--- |
-| 📅 **Reaktív Órarend & Naptár** | Tiszta heti és napi bontás, teremkiírásokkal, ütköző órák összevonásával és automatikus idővonal-követéssel. |
-| 📊 **Jegyek, Átlagok & Kreditek** | Súlyozott tanulmányi átlag, ösztöndíjindex, megszerzett kreditek száma és „szellem-jegy” célkalkulátor. |
-| 🔔 **Intelligens Értesítések** | Időben szólunk a közeledő órákról, tantermi változásokról, vizsgákról és az időszakok kezdetéről/végéről. |
-| 💬 **Üzenetközpont** | Azonnal értesülsz az oktatói és tanulmányi üzenetekről; olvasd el őket egy érintéssel, keresgélés nélkül. |
-| 💳 **Pénzügyek Átláthatóan** | Kövesd nyomon a befizetési kötelezettségeidet, ösztöndíjaidat és az egyetemi költéseidet. |
-| 🎨 **Gyönyörű Témák** | Sötét, Világos, Óbuda Neptun kék, E-Ink és megannyi testreszabható színvilág. |
-| 🔒 **Maximális Adatvédelem** | Az adataid nem mennek külső szerverre; a telefonod biztonságos tárhelyén (Keystore) tárolódnak. |
+| Funkció                           | Mit nyújt neked?                                                                                             |
+| :-------------------------------- | :----------------------------------------------------------------------------------------------------------- |
+| 📅 **Reaktív Órarend & Naptár**   | Tiszta heti és napi bontás, teremkiírásokkal, ütköző órák összevonásával és automatikus idővonal-követéssel. |
+| 📊 **Jegyek, Átlagok & Kreditek** | Súlyozott tanulmányi átlag, ösztöndíjindex, megszerzett kreditek száma és „szellem-jegy” célkalkulátor.      |
+| 🔔 **Intelligens Értesítések**    | Időben szólunk a közeledő órákról, tantermi változásokról, vizsgákról és az időszakok kezdetéről/végéről.    |
+| 💬 **Üzenetközpont**              | Azonnal értesülsz az oktatói és tanulmányi üzenetekről; olvasd el őket egy érintéssel, keresgélés nélkül.    |
+| 💳 **Pénzügyek Átláthatóan**      | Kövesd nyomon a befizetési kötelezettségeidet, ösztöndíjaidat és az egyetemi költéseidet.                    |
+| 🎨 **Gyönyörű Témák**             | Sötét, Világos, Óbuda Neptun kék, E-Ink és megannyi testreszabható színvilág.                                |
+| 🔒 **Maximális Adatvédelem**      | Az adataid nem mennek külső szerverre; a telefonod biztonságos tárhelyén (Keystore) tárolódnak.              |
 
 ---
 
@@ -99,6 +101,15 @@ Egyetlen perc alatt elküldheted nekünk az észrevételedet:
 <details open>
 <summary><b>✨ v2.x Kiadások (Legfrissebb változatok)</b></summary>
 <br/>
+
+### 🪐 v2.5.0 (2026. december 22.) — Megajánlott jegyek, okosabb értesítések & tanulmányi tervező
+* 🎓 **Megajánlott jegyek:** Összes új megajánlott jegy egy helyen, közvetlen elfogadás az alkalmazáson belül, korábban feldolgozott ajánlatok követése, ki-/bekapcsolható értesítések az új jegyekről, valamint figyelmeztetés, ha egy meglévő vizsgajelentkezés érintheti az ajánlatot.
+* 📚 **Tárgyfelvétel & Tanulmányi Tervező:** Teljes körű böngészés a valós egyetemi tárgyak, kurzusok és félévek között korlátozások, minta- és helyőrző adatok nélkül. Kurzusopciók és heti órarendek megtekintése, személyes tanulmányi terv státuszfrissítéssel (teljesített, sikertelen, leadott tárgyak), jegyszimuláció az eredményekre gyakorolt hatás ellenőrzéséhez, és menthető tervek.
+* 🔔 **Okosabb értesítések:** Üzenetek olvasottnak jelölése közvetlenül az értesítésből, beszélgetések némítása és némításának feloldása bármikor, értesítés az új megajánlott jegyekről, és megbízhatóbb kézbesítés kevesebb duplikációval.
+* 📱 **Továbbfejlesztett kezdőképernyő widget:** A teljes képzési előrehaladás, a megszerzett és még szükséges kreditek, az aktuális félévi kreditek, a súlyozott átlag és az ösztöndíjindex követése az app megnyitása nélkül.
+* 💬 **Üzenetek fejlesztései:** Gyorsabb és megbízhatóbb betöltés, gördülékenyebb előnézetek, hosszú beszélgetések jobb kezelése, pontosabb olvasottsági státuszfrissítés, érthetőbb betöltési/hibaüzenetek és újrapróbálkozás gomb hiba esetén.
+* 📊 **Tanulmányi előrehaladás:** Pontosabb jegy- és tárgystátusz-információk, tisztább megkülönböztetés a teljesített, folyamatban lévő és sikertelen tárgyak között, megbízhatóbb kredit- és átlagszámítás, javított félév- és elmaradás-követés, valamint nagy méretű adathalmazok jobb kezelése.
+* ✨ **Általános élmény:** Hasznosabb betöltő- és üres állapotok, jobb navigáció és értesítésjelzők, fejlettebb támogatás hosszú szövegekhez és különböző nyelvekhez, egységesebb megjelenés az egész alkalmazásban.
 
 ### 🪐 v2.4.0 — Saját Órarend, Tárgyfelvétel Tervező v2, Offline-First & Natív Élő Widgetek
 * 📅 **Saját Órarend Események:** Személyes órák, konzultációk és szabadidős események felvétele az órarendbe (egyszeri, minden héten, páros/páratlan heteken, kéthetente), natív dial óraválasztóval és naptárral, egyéni ikonokkal. Teljesen beépül az online, offline és ICS naptárakba és a widgetekbe.
