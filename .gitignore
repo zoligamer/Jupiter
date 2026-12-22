@@ -47,4 +47,4 @@ app.*.map.json
 /android/app/release
 
 # Dont leak anything server related into the internet
-/lib/app_analitics_server_send.dart
+/lib/app_analitics_server_send.dartbackup-*.tar.xz
